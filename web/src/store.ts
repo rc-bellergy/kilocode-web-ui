@@ -225,7 +225,8 @@ function removePart(messages: Message[], messageID: string, partID: string): Mes
  * Merge kilo's git-project registry with directories that only have sessions.
  * Directories without a git repo never register a project (their sessions are
  * filed under the "global" catch-all), so synthesize a project entry per
- * orphan session directory. Also dedupes registry rows that share a worktree.
+ * orphan session directory from the cross-project session listing. Also
+ * dedupes registry rows that share a worktree.
  */
 function mergeProjects(projects: Project[], orphanSessions: SessionInfo[]): Project[] {
   const byWorktree = new Map<string, Project>()
@@ -233,17 +234,22 @@ function mergeProjects(projects: Project[], orphanSessions: SessionInfo[]): Proj
     const existing = byWorktree.get(p.worktree)
     if (!existing || (p.time?.updated ?? 0) > (existing.time?.updated ?? 0)) byWorktree.set(p.worktree, p)
   }
+  const orphans = new Map<string, Project>()
   for (const s of orphanSessions) {
     const dir = s.directory
     if (!dir || byWorktree.has(dir)) continue
-    byWorktree.set(dir, {
+    const created = s.time?.created ?? 0
+    const updated = s.time?.updated ?? 0
+    const existing = orphans.get(dir)
+    if (existing && (existing.time?.updated ?? 0) >= updated) continue
+    orphans.set(dir, {
       id: `orphan:${dir}`,
       worktree: dir,
-      time: { created: s.time?.created ?? 0, updated: s.time?.updated ?? 0 },
+      time: { created, updated },
       sandboxes: [],
     })
   }
-  return [...byWorktree.values()]
+  return [...byWorktree.values(), ...orphans.values()]
 }
 
 /** Append a streaming delta to a part's text field (message.part.delta). */
@@ -323,15 +329,19 @@ export const useStore = create<AppState>((set, get) => ({
 
   async refreshProjects() {
     try {
-      // The /project registry only contains git-resolvable directories; a
-      // directory-less session listing adds orphan dirs (non-git projects).
-      const [projects, orphans] = await Promise.all([
+      // The /project registry only contains git-resolvable directories. The
+      // cross-project session listing covers every directory that has ever
+      // had a session — including non-git projects (pms-monitor & co), which
+      // are filed under the "global" project and never appear in /project.
+      // (A directory-less /session call is NOT global: it resolves to the
+      // kilo serve cwd's project and only lists that project's sessions.)
+      const [projects, allSessions] = await Promise.all([
         api.get.projects(),
-        api.get.sessions(null).catch(() => [] as SessionInfo[]),
+        api.get.allSessions().catch(() => [] as SessionInfo[]),
       ])
       // Default to the most recently active project; stale entries (deleted
       // directories) sit at the top of the raw list and fail server-side.
-      const byActivity = mergeProjects(projects, orphans).sort(
+      const byActivity = mergeProjects(projects, allSessions).sort(
         (a, b) => (b.time?.updated ?? 0) - (a.time?.updated ?? 0),
       )
       const fallback = get().directory ?? byActivity[0]?.worktree ?? null
