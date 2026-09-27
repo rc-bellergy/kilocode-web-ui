@@ -1,5 +1,5 @@
-# Shared .env parsing helpers with dotenv semantics, sourced by kilo-serve.sh
-# and sync-kilo-password.sh. A trailing CR and one pair of matching
+# Shared .env parsing helpers with dotenv semantics, sourced by
+# kilo-password-watch.sh. A trailing CR and one pair of matching
 # surrounding quotes (single or double) are stripped, so shell-extracted
 # values always equal what the backend's dotenv (server/src/env.ts) reads.
 

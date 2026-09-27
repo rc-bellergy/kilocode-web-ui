@@ -16,6 +16,11 @@ services:
       # Container viewpoint: kilo serve runs on the host (attach mode).
       # Real environment wins over env_file values.
       KILO_SERVER_URL: http://host.docker.internal:${KILO_SERVE_PORT:-4096}
+      # Live kilo serve password, mirrored from the host process by
+      # scripts/kilo-password-watch.sh. The backend re-reads it on every
+      # attach attempt, so the extension's password rotation recovers
+      # without recreating the container.
+      KILO_SERVER_PASSWORD_FILE: /app/secrets/kilo_server_password
       # Inside the container every client IP is the OrbStack gateway (198.19.x),
       # so the app-level allowlist is meaningless there; network-level
       # restriction comes from the port bindings above.
@@ -24,5 +29,9 @@ services:
       # Not needed on OrbStack (native support); kept for portability to Linux.
       - "host.docker.internal:host-gateway"
     volumes:
+      # Live kilo serve password (see scripts/kilo-password-watch.sh); ro.
+      # Default ./secrets for dev; the macOS installer points KILO_SECRETS_DIR
+      # in .env at ~/.config/kilocode-web/secrets (TCC-safe for the watcher).
+      - "${KILO_SECRETS_DIR:-./secrets}:/app/secrets:ro"
       # Model favourites and other kilo-web state; survives container rebuilds.
       - "./data:/app/data"

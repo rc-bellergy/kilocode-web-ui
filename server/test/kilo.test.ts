@@ -1,4 +1,6 @@
 import { afterAll, afterEach, describe, expect, it } from "vitest"
+import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { KiloManager } from "../src/kilo.js"
@@ -208,6 +210,56 @@ describe("attach mode", () => {
     try {
       const m = track(
         newManager({ KILO_SERVER_URL: mock.kiloUrl, KILO_SERVER_PASSWORD: "mock-secret" }, { attachProbeMs: 100 }),
+      )
+      await m.init()
+      await waitFor(() => m.status.ready)
+      expect(m.authHeader()).toContain("Basic ")
+      m.stop()
+    } finally {
+      await mock.close()
+    }
+  })
+
+  it("re-reads the password file: rotation recovers via retryNow (KILO_SERVER_PASSWORD_FILE)", async () => {
+    const mock = await startMockKilo({ password: "rotated-secret" })
+    const file = path.join(os.tmpdir(), `kilo-pw-${process.pid}-${Date.now()}`)
+    fs.writeFileSync(file, "stale-secret")
+    try {
+      const m = track(
+        newManager(
+          { KILO_SERVER_URL: mock.kiloUrl, KILO_SERVER_PASSWORD: undefined, KILO_SERVER_PASSWORD_FILE: file },
+          { attachProbeMs: 100, restartBaseDelayMs: 50 },
+        ),
+      )
+      await m.init()
+      // Stale file password → 401 terminal, like a container baked with the old password.
+      await waitFor(() => m.status.error?.includes("rejected credentials"), 3_000)
+      expect(m.status.ready).toBe(false)
+      // Watcher updates the file; the health-poll hook (auth.ts) kicks retryNow,
+      // and attachOnce re-reads the file instead of the stale env value.
+      fs.writeFileSync(file, "rotated-secret")
+      m.retryNow()
+      await waitFor(() => m.status.ready, 3_000)
+      expect(m.status.error).toBeNull()
+      m.stop()
+    } finally {
+      fs.rmSync(file, { force: true })
+      await mock.close()
+    }
+  })
+
+  it("falls back to KILO_SERVER_PASSWORD when the password file is missing", async () => {
+    const mock = await startMockKilo({ password: "mock-secret" })
+    try {
+      const m = track(
+        newManager(
+          {
+            KILO_SERVER_URL: mock.kiloUrl,
+            KILO_SERVER_PASSWORD: "mock-secret",
+            KILO_SERVER_PASSWORD_FILE: path.join(os.tmpdir(), "kilo-pw-does-not-exist"),
+          },
+          { attachProbeMs: 100 },
+        ),
       )
       await m.init()
       await waitFor(() => m.status.ready)

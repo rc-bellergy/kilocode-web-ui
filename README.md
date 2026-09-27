@@ -4,8 +4,6 @@
 
 A self-hosted web app for using [Kilo Code](https://kilo.ai) in the browser. The backend runs on `kilo serve` (the Kilo CLI): it can start a new instance automatically, or attach to one that is already running.
 
-![](assets/screen02.png)
-
 ## Goals
 
 - Use Kilo Code without opening VS Code
@@ -40,20 +38,18 @@ A self-hosted web app for using [Kilo Code](https://kilo.ai) in the browser. The
    | Variable | Meaning |
    |---|---|
    | `KILO_WEB_PASSWORD` | Web login password (defaults to `kilo` with a log warning if unset; always set this for public deploys) |
-   | `KILO_SERVER_PASSWORD` | Basic auth password for kilo serve |
+   | `KILO_SERVER_PASSWORD` | Optional fallback: Basic auth password for kilo serve, used only before the watcher has written `secrets/kilo_server_password` |
    | `ZEROTIER_IP` | Local ZeroTier interface IP; compose binds the port to it (**required** — `docker compose up` fails if unset/empty, so the port never ends up on 0.0.0.0) |
    | `ALLOWED_IPS` | IP allowlist for native runs, e.g. `127.0.0.1,::1,203.0.113.0/24` |
-   | `KILO_SERVE_PORT` | Optional, kilo serve port (default `4096`); `kilo-serve.sh`, `sync-kilo-password.sh`, and compose's `KILO_SERVER_URL` all follow it |
+   | `KILO_SERVE_PORT` | Optional, kilo serve port (default `4096`); `kilo-password-watch.sh` and compose's `KILO_SERVER_URL` follow it |
 
-2. Start kilo serve on the host (`127.0.0.1:4096`, Basic auth):
+2. Install the kilo password watcher (one-time):
 
    ```bash
-   scripts/kilo-serve.sh
+   scripts/install-kilo-password-watch.sh
    ```
 
-   To start it at boot: `scripts/install-kilo-serve.sh` (creates a launchd agent from a template, using the current absolute repo path).
-
-   If you attach to the kilo serve spawned by the VS Code extension (port 4096), its password rotates each time the extension restarts. When the dashboard shows `rejected credentials (401)`, run `scripts/sync-kilo-password.sh` to sync the current password and rebuild the container.
+   The app attaches to the kilo serve the VS Code Kilo extension auto-spawns on `127.0.0.1:4096`, and that server rotates its Basic auth password on every extension restart. The watcher (a launchd agent, starts at login) mirrors the live password into `~/.config/kilocode-web/secrets/kilo_server_password` — it lives there, not in the repo, because macOS TCC blocks background agents from reading `~/Documents`. The installer points compose at it via `KILO_SECRETS_DIR` in `.env` (run `docker compose up -d` once after installing); without the variable compose falls back to `./secrets` (Linux/dev). The backend re-reads the file on every attach attempt, so a rotated password recovers automatically — a few seconds after the dashboard polls health — with no `.env` password edits and no container recreate. For a manual one-shot sync: `scripts/kilo-password-watch.sh --once`.
 
 3. Build and start the container (the container attaches to the host's kilo serve through `host.docker.internal`; project paths, git, and `~/.config/kilo` all stay on the host):
 
@@ -71,7 +67,7 @@ Common commands:
 ```bash
 docker compose logs -f   # view logs
 docker compose down      # stop
-scripts/sync-kilo-password.sh  # on kilo 401: sync the current 4096 password into .env and rebuild the container
+scripts/kilo-password-watch.sh --once  # manual password sync (normally automatic via the watcher)
 ```
 
 ### Backend environment variables
@@ -85,7 +81,7 @@ The backend loads the repo root `.env` on start; **real environment variables al
 | `PORT` / `HOST` | `3100` / `0.0.0.0` | Backend listen port / address |
 | `KILO_CLI_PATH` | `kilo` | kilo CLI path for spawn mode |
 | `KILO_SERVER_URL` | – | Attach mode target (e.g. `http://127.0.0.1:4096`); compose sets it to `host.docker.internal:4096` inside the container |
-| `KILO_SERVER_USERNAME` / `KILO_SERVER_PASSWORD` | `kilo` / – | Attach mode Basic auth (spawn mode generates random credentials) |
+| `KILO_SERVER_USERNAME` / `KILO_SERVER_PASSWORD` | `kilo` / – | Attach mode Basic auth (spawn mode generates random credentials). Env password is only the fallback; when `KILO_SERVER_PASSWORD_FILE` (compose: `/app/secrets/kilo_server_password`, kept current by `scripts/kilo-password-watch.sh`) is readable it wins, re-read on every attach — empty file = unsecured target |
 | `COOKIE_SECURE` | `0` | Set to `1` when serving over HTTPS |
 | `ZEROTIER_IP` | – | Used by compose for port binding |
 | `REQUESTY_JEV_KEY` | – | requesty.ai router API key for Jev auto-approve; unset = feature off |
@@ -137,8 +133,6 @@ flowchart TD
     CB -- no --> Z
 ```
 
-![](assets/screen03.png)
-
 1. **Secret redaction**: known token shapes (`ghp_…`, `sk-…`, `AKIA…`, `bearer …`, `token=…`, …) become `«redacted»` before anything is sent or logged.
 2. **Blocklist** (checked after redaction; a hit is high risk without asking Jev — adversarial command text cannot talk its way past it): `sudo`, `rm` with recursive+force flags, `git push --force` (but not `--force-with-lease`), `git reset --hard`, `curl|wget … | sh`, `dd of=/if=`, `mkfs`, `chmod -R 777 /`, fork bombs, `> /dev/sd*`, `nuke`. Extend with `JEV_BLOCKLIST_EXTRA`.
 3. **Jev scores → risk** (`mapRisk`, the single mapping source shared by real calls, `JEV_MOCK` and the eval harness):
@@ -175,6 +169,6 @@ Last eval summary (2026-09-21, reworded questions v2, `typesafe/jev-1.13.0` via 
 
 - **Network layer (Docker)**: the port is only published on `127.0.0.1` + the ZeroTier interface; LAN access to 3100 gets connection refused. Inside the container, compose overrides `ALLOWED_IPS` to empty (from the container, every client IP looks like the OrbStack gateway, so an allowlist is useless there); the defense is port binding.
 - **App layer (native)**: when running via `npm start` directly, client IPs are real, the `ALLOWED_IPS` allowlist fully applies, and IPs not listed get 403.
-- **Auth**: `KILO_WEB_PASSWORD` defaults to `kilo` (with a startup warning) if unset; always set it for public deploys. The host's kilo serve is protected by `KILO_SERVER_PASSWORD` Basic auth and binds only to `127.0.0.1`, so it is not exposed to the LAN.
-- **Secrets**: `.env` is gitignored; secrets are never baked into the Docker image.
+- **Auth**: `KILO_WEB_PASSWORD` defaults to `kilo` (with a startup warning) if unset; always set it for public deploys. The host's kilo serve requires Basic auth and binds only to `127.0.0.1`, so it is not exposed to the LAN.
+- **Secrets**: `.env` is gitignored; secrets are never baked into the Docker image. The live kilo serve password file (written by the watcher, `~/.config/kilocode-web/secrets` on macOS — outside the repo) sits in a mode-700 directory as a mode-600 file, and the container mounts it read-only.
 - **Sessions**: cookies are signed with a key generated at each startup, so restarting the backend logs everyone out. For public serving, always use HTTPS (or a tunnel) and set `COOKIE_SECURE=1`.

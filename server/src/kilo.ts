@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import crypto from "node:crypto"
 import { EventEmitter } from "node:events"
+import { readFileSync } from "node:fs"
 
 export interface KiloStatus {
   mode: "spawned" | "attached"
@@ -107,6 +108,27 @@ export class KiloManager extends EventEmitter {
     return raw.endsWith("/") ? raw.slice(0, -1) : raw
   }
 
+  /**
+   * Password for the attach target, re-read on every attach attempt: the
+   * VS Code extension's kilo serve rotates its password on every restart,
+   * and scripts/kilo-password-watch.sh mirrors the live value into
+   * KILO_SERVER_PASSWORD_FILE (bind-mounted read-only into the container),
+   * so a rotation recovers via the next attach/probe without recreating the
+   * container. Precedence: password file (empty content = unsecured target)
+   * wins over the KILO_SERVER_PASSWORD env var.
+   */
+  private readPassword(): string | null {
+    const file = process.env.KILO_SERVER_PASSWORD_FILE
+    if (file) {
+      try {
+        return readFileSync(file, "utf8").trim() || null
+      } catch {
+        /* missing/unreadable file: fall back to the env var */
+      }
+    }
+    return process.env.KILO_SERVER_PASSWORD || null
+  }
+
   private startAttachCycle() {
     if (this.stopped || this.attachCycleRunning || this.ready) return
     this.attachCycleRunning = true
@@ -135,11 +157,7 @@ export class KiloManager extends EventEmitter {
   /** One attach attempt. Returns true on success, false on retryable failure. */
   private async attachOnce(attempt: number): Promise<boolean> {
     const url = this.attachTarget()
-    if (process.env.KILO_SERVER_PASSWORD) {
-      this.password = process.env.KILO_SERVER_PASSWORD
-    } else {
-      this.password = null // target is unsecured
-    }
+    this.password = this.readPassword()
     try {
       const res = await fetch(`${url}/project`, {
         headers: this.authHeader() ? { Authorization: this.authHeader()! } : {},
