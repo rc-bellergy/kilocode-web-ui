@@ -624,6 +624,20 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
         json(res, 200, list)
         return
       }
+      // Cross-project session listing: every session across ALL directories,
+      // newest first (kilo's experimental endpoint; the web app's project
+      // fallback synthesizes projects from these directories).
+      if (url.pathname === "/experimental/session" && req.method === "GET") {
+        const list = [...state.sessions.values()]
+          .sort(
+            (a, b) =>
+              Number((b.info.time as { updated: number } | undefined)?.updated ?? 0) -
+              Number((a.info.time as { updated: number } | undefined)?.updated ?? 0),
+          )
+          .map((s) => ({ ...s.info }))
+        json(res, 200, list)
+        return
+      }
       if (url.pathname === "/session" && req.method === "POST") {
         const session = createSession(directory ?? "/tmp/kilo-e2e/project-a")
         json(res, 200, session.info)

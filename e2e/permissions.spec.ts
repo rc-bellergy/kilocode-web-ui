@@ -31,8 +31,9 @@ test.describe("E2E-6 permission inbox", () => {
     // Allow once (panel stays open and live-updates with new requests).
     await panel.getByRole("button", { name: "Approve" }).click()
     await expect(inboxButton.locator("span", { hasText: "1" })).toHaveCount(0)
-    const { replies } = await mockState()
-    expect(replies.at(-1)).toMatchObject({ requestID: request.id, reply: "once" })
+    await expect
+      .poll(async () => (await mockState()).replies.at(-1))
+      .toMatchObject({ requestID: request.id, reply: "once" })
     await expect(panel.getByText("Nothing pending")).toBeVisible()
 
     // Always allow on a fresh request rendered into the same panel.

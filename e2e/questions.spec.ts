@@ -28,11 +28,12 @@ test.describe("E2E-8 agent questions (question.v2)", () => {
     await form.getByRole("button", { name: "Submit" }).click()
 
     // kilo received answers: one array of selected labels per question.
-    const { questionReplies } = await mockState()
-    expect(questionReplies.at(-1)).toMatchObject({
-      answers: [["PostgreSQL (Recommended)"]],
-      rejected: false,
-    })
+    await expect
+      .poll(async () => (await mockState()).questionReplies.at(-1))
+      .toMatchObject({
+        answers: [["PostgreSQL (Recommended)"]],
+        rejected: false,
+      })
 
     // The tool card shows the answered state with the chosen label.
     const card = page.getByTestId("question-tool-card")
@@ -140,8 +141,9 @@ test.describe("E2E-8 agent questions (question.v2)", () => {
     await form.getByRole("radio", { name: /PostgreSQL/ }).check()
     await form.getByRole("button", { name: "Submit" }).click()
 
-    const { questionReplies } = await mockState()
-    expect(questionReplies.at(-1)?.answers).toEqual([["PostgreSQL (Recommended)"]])
+    await expect
+      .poll(async () => (await mockState()).questionReplies.at(-1)?.answers)
+      .toEqual([["PostgreSQL (Recommended)"]])
     await expect(inboxButton.locator("span", { hasText: "1" })).toHaveCount(0)
   })
 })

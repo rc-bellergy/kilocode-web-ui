@@ -21,6 +21,11 @@ services:
       # attach attempt, so the extension's password rotation recovers
       # without recreating the container.
       KILO_SERVER_PASSWORD_FILE: /app/secrets/kilo_server_password
+      # Manifest of EVERY running kilo serve (the VS Code extension spawns
+      # one per window, each on a random port with its own password),
+      # written by scripts/kilo-password-watch.sh. Used to fan out
+      # per-process state: pending permissions/questions, busy statuses.
+      KILO_SERVERS_FILE: /app/secrets/kilo_servers.json
       # Inside the container every client IP is the OrbStack gateway (198.19.x),
       # so the app-level allowlist is meaningless there; network-level
       # restriction comes from the port bindings above.

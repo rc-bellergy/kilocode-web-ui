@@ -270,3 +270,73 @@ describe("attach mode", () => {
     }
   })
 })
+
+describe("attach mode multi-target manifest", () => {
+  function manifestFile(): string {
+    return path.join(os.tmpdir(), `kilo-manifest-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+  }
+
+  it("attaches to manifest targets next to the env target", async () => {
+    const mockA = await startMockKilo()
+    const mockB = await startMockKilo({ password: "b-secret" })
+    const file = manifestFile()
+    fs.writeFileSync(file, JSON.stringify([{ pid: 7, port: mockB.kiloPort, password: "b-secret" }]))
+    try {
+      const m = track(
+        newManager({ KILO_SERVER_URL: mockA.kiloUrl, KILO_SERVERS_FILE: file }, { attachProbeMs: 150 }),
+      )
+      await m.init()
+      await waitFor(() => m.readyTargets().length === 2)
+      expect(m.status.ready).toBe(true)
+      expect(m.primaryTarget()?.key).toBe("env")
+      m.stop()
+    } finally {
+      fs.rmSync(file, { force: true })
+      await mockA.close()
+      await mockB.close()
+    }
+  })
+
+  it("drops manifest targets when they disappear from the file", async () => {
+    const mockA = await startMockKilo()
+    const mockB = await startMockKilo({ password: "b-secret" })
+    const file = manifestFile()
+    fs.writeFileSync(file, JSON.stringify([{ pid: 7, port: mockB.kiloPort, password: "b-secret" }]))
+    try {
+      const m = track(
+        newManager({ KILO_SERVER_URL: mockA.kiloUrl, KILO_SERVERS_FILE: file }, { attachProbeMs: 150 }),
+      )
+      await m.init()
+      await waitFor(() => m.readyTargets().length === 2)
+      fs.writeFileSync(file, JSON.stringify([]))
+      m.retryNow()
+      await waitFor(() => m.readyTargets().length === 1)
+      expect(m.status.ready).toBe(true) // env target still serves
+      m.stop()
+    } finally {
+      fs.rmSync(file, { force: true })
+      await mockA.close()
+      await mockB.close()
+    }
+  })
+
+  it("recovers a rotated manifest password on the next cycle", async () => {
+    const mockB = await startMockKilo({ password: "fresh-secret" })
+    const file = manifestFile()
+    fs.writeFileSync(file, JSON.stringify([{ pid: 7, port: mockB.kiloPort, password: "stale-secret" }]))
+    try {
+      const m = track(newManager({ KILO_SERVER_URL: undefined, KILO_SERVERS_FILE: file }, { attachProbeMs: 150 }))
+      await m.init()
+      await waitFor(() => m.status.error?.includes("rejected credentials"), 3_000)
+      expect(m.status.ready).toBe(false)
+      fs.writeFileSync(file, JSON.stringify([{ pid: 7, port: mockB.kiloPort, password: "fresh-secret" }]))
+      m.retryNow()
+      await waitFor(() => m.status.ready, 3_000)
+      expect(m.readyTargets()[0]?.url).toBe(mockB.kiloUrl)
+      m.stop()
+    } finally {
+      fs.rmSync(file, { force: true })
+      await mockB.close()
+    }
+  })
+})
