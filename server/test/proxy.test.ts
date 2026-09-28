@@ -106,7 +106,7 @@ describe("proxy", () => {
     await waitFor(() => mock.state.sseClients === 0)
   }, 20_000)
 
-  it("forwards Last-Event-ID on the SSE upstream request (P1-3)", async () => {
+  it("does not forward Last-Event-ID upstream (per-target id spaces, gap-fill covers reconnects)", async () => {
     const ac = new AbortController()
     const res = await fetch(`${base}/api/kilo/event`, {
       headers: { cookie, accept: "text/event-stream", "Last-Event-ID": "evt_forwarded_123" },
@@ -115,7 +115,7 @@ describe("proxy", () => {
     expect(res.status).toBe(200)
     await readUntil(res.body!.getReader(), "server.connected")
     ac.abort()
-    expect(mock.state.lastEventIDs.at(-1)).toBe("evt_forwarded_123")
+    expect(mock.state.lastEventIDs.at(-1)).toBeUndefined()
   })
 })
 

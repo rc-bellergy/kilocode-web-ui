@@ -27,8 +27,6 @@ export function proxyHandler(req: Request, res: Response) {
   // SSE first: when kilo is not ready the EventSource must be held open (a
   // non-200 response makes browsers close the stream permanently instead of
   // reconnecting). pipeSse waits for kilo to recover.
-  // Phase 2 note: the event stream stays single-target (primary) for now;
-  // cross-target permission.asked events arrive via the merged pending lists.
   if (req.url === "/event" || req.url.startsWith("/event?")) {
     void pipeSse(req, res)
     return
@@ -235,120 +233,179 @@ function sendUpstreamResponse(upstream: UpstreamResponse, res: Response) {
   stream.on("error", () => res.end())
 }
 
+// ---------------------------------------------------------------- SSE mux
+
+/**
+ * Phase 2: one upstream SSE per kilo serve target, multiplexed into the
+ * single client stream. Windows opening/closing converge within one sync
+ * tick; frames are forwarded verbatim except each upstream's
+ * server.connected, which is re-emitted throttled so N targets connecting
+ * at once trigger one client-side gap-fill instead of a burst (a target
+ * (re)connecting >2s later still emits, so recovery gap-fills fire).
+ *
+ * Last-Event-ID is deliberately NOT forwarded: every target has its own
+ * event-id space, so a replay cursor from one would be meaningless on the
+ * others — the client's server.connected gap-fill covers reconnect gaps.
+ */
+interface MuxUpstream {
+  key: string
+  abort: AbortController
+}
+
+const SYNC_TICK_MS = 2_000
+/** Reconnect backoff after an upstream drop (dies/probe-lag churn guard). */
+const UPSTREAM_BACKOFF_MS = 3_000
+/** Minimum spacing between mux-emitted server.connected frames. */
+const CONNECTED_EMIT_MS = 2_000
+
 async function pipeSse(req: Request, res: Response) {
   const dbg = debugLogger("sse")
   dbg(`request ${req.url}`)
-  const abort = new AbortController()
-  req.on("close", () => {
-    dbg("req closed")
-    abort.abort()
-  })
-  res.on("close", () => {
-    dbg("res closed")
-    abort.abort()
-  })
-  const stopped = () => abort.signal.aborted || res.writableEnded || res.destroyed
 
   // Open the client stream immediately: a non-200 (or non-event-stream)
   // response makes browsers close the EventSource permanently instead of
-  // reconnecting. All failures — kilo down, probe lag, refused upstream —
-  // are handled INSIDE this stream with keepalives and retries.
+  // reconnecting. While no upstream exists the stream is held open with
+  // keepalives until a target becomes ready.
   sseHeaders(res)
   res.flushHeaders()
   res.write("retry: 2000\n\n")
 
-  // Base headers only: the Basic auth header must be built per attempt —
-  // spawn-mode kilo restarts rotate the password (P0-1 restart path).
-  const headers: Record<string, string> = { accept: "text/event-stream" }
-  const lastEventID = req.headers["last-event-id"]
-  if (typeof lastEventID === "string" && lastEventID) headers["last-event-id"] = lastEventID
-
-  const deadline = Date.now() + 120_000
   const keepAlive = setInterval(() => {
     if (!res.writableEnded) res.write(":ka\n\n")
   }, 10_000)
 
-  const cleanup = () => {
-    clearInterval(keepAlive)
-    abort.abort()
-    if (!res.writableEnded) res.end()
+  const upstreams = new Map<string, MuxUpstream>()
+  const blockedUntil = new Map<string, number>()
+  let lastConnectedEmit = 0
+  let done: () => void = () => {}
+  const doneP = new Promise<void>((resolve) => {
+    done = resolve
+  })
+  const stopped = () => res.writableEnded || res.destroyed
+
+  const writeFrame = (frame: string) => {
+    if (!stopped()) res.write(frame)
   }
 
-  try {
-    while (Date.now() < deadline && !stopped()) {
-      // Wait for kilo readiness (the ready flag may lag a kill by one probe).
-      if (!kilo.baseUrl() || !kilo.status.ready) {
-        dbg("waiting for kilo ready")
-        await waitFor(() => (kilo.baseUrl() && kilo.status.ready) || stopped(), deadline - Date.now())
-        if (stopped()) return
-        if (!kilo.baseUrl() || !kilo.status.ready) break // deadline hit
-        dbg("kilo became ready")
-      }
+  const maybeEmitConnected = () => {
+    const now = Date.now()
+    if (now - lastConnectedEmit < CONNECTED_EMIT_MS) return
+    lastConnectedEmit = now
+    writeFrame(`data: ${JSON.stringify({ id: `evt_mux_${now}`, type: "server.connected", properties: {} })}\n\n`)
+  }
 
+  const disconnect = (key: string) => {
+    const up = upstreams.get(key)
+    if (!up) return
+    upstreams.delete(key)
+    up.abort.abort()
+    blockedUntil.set(key, Date.now() + UPSTREAM_BACKOFF_MS)
+    dbg(`upstream ${key} disconnected (${upstreams.size} left)`)
+    // Nothing left to multiplex: end the client stream so the browser
+    // reconnects into a fresh mux cycle (single-target behavior parity).
+    if (upstreams.size === 0 && !stopped()) res.end()
+  }
+
+  /** Forward one complete upstream frame (\n\n-delimited block). */
+  const deliver = (frame: string) => {
+    if (frame.startsWith("data:")) {
       try {
-        // Connect timeout only (P1-3): the timer must not abort the body
-        // stream once connected, or healthy long-lived SSE dies after 10s.
+        const parsed = JSON.parse(frame.slice(5).trimStart()) as { type?: string }
+        if (parsed?.type === "server.connected") {
+          maybeEmitConnected()
+          return
+        }
+      } catch {
+        /* not a JSON data frame: forward verbatim */
+      }
+    }
+    writeFrame(`${frame}\n\n`)
+  }
+
+  const connect = (key: string, url: string, auth: string | null) => {
+    if (upstreams.has(key)) return
+    const up: MuxUpstream = { key, abort: new AbortController() }
+    upstreams.set(key, up)
+    dbg(`connecting ${key} ${url}`)
+    void (async () => {
+      try {
+        // Connect timeout only: the timer must not abort the body stream
+        // once connected, or healthy long-lived SSE dies after 10s (P1-3).
         const connectAbort = new AbortController()
         const connectTimer = setTimeout(() => connectAbort.abort(), 10_000)
         const signal =
           typeof AbortSignal.any === "function"
-            ? AbortSignal.any([abort.signal, connectAbort.signal])
-            : abort.signal
-        const base = kilo.baseUrl()!
-        const auth = kilo.authHeader()
-        const upstream = await fetch(`${base}${req.url}`, {
-          headers: auth ? { ...headers, authorization: auth } : headers,
+            ? AbortSignal.any([up.abort.signal, connectAbort.signal])
+            : up.abort.signal
+        const upstream = await fetch(`${url}${req.url}`, {
+          headers: { accept: "text/event-stream", ...(auth ? { authorization: auth } : {}) },
           signal,
         })
         clearTimeout(connectTimer)
-        if (upstream.ok && upstream.body) {
-          dbg(`upstream connected ${base}`)
-          const stream = Readable.fromWeb(upstream.body as import("node:stream/web").ReadableStream)
-          stream.pipe(res)
-          stream.on("error", (err) => {
-            dbg(`stream error: ${err.message}`)
-            cleanup()
-          })
-          stream.on("close", () => {
-            dbg("stream closed")
-            cleanup()
-          })
-          res.on("close", cleanup)
+        if (!upstream.ok || !upstream.body) {
+          dbg(`upstream ${key} non-ok status ${upstream.status}`)
+          disconnect(key)
           return
         }
-        // Non-ok upstream (e.g. rotated password pre-restart): fall through
-        // and retry with fresh credentials below.
-        dbg(`upstream non-ok status ${upstream.status}`)
-      } catch (err) {
-        // Upstream refused (ready flag stale, kilo dying/restarting): retry.
-        dbg(`upstream attempt failed: ${err instanceof Error ? err.message : String(err)}`)
+        dbg(`upstream ${key} connected`)
+        const reader = upstream.body.getReader()
+        const decoder = new TextDecoder()
+        let buf = ""
+        while (true) {
+          if (up.abort.signal.aborted) {
+            await reader.cancel().catch(() => {})
+            return
+          }
+          const { done: readerDone, value } = await reader.read()
+          if (readerDone) break
+          buf += decoder.decode(value, { stream: true })
+          let idx: number
+          while ((idx = buf.indexOf("\n\n")) !== -1) {
+            const frame = buf.slice(0, idx)
+            buf = buf.slice(idx + 2)
+            if (frame.trim()) deliver(frame)
+          }
+        }
+      } catch {
+        /* aborted / network error: fall through to disconnect */
       }
-
-      // Give the manager a moment to flip not-ready (probe) so the loop
-      // cannot spin against a stale ready flag; bounded so a persistently
-      // unhealthy upstream is still retried periodically.
-      await waitFor(() => !kilo.status.ready || stopped(), 15_000)
-    }
-    // Deadline or gave up: end cleanly so the browser retries by itself.
-    if (!res.writableEnded) res.end()
-  } finally {
-    clearInterval(keepAlive)
+      disconnect(key)
+    })()
   }
-}
 
-function waitFor(probe: () => unknown, timeoutMs: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const t0 = Date.now()
-    const poll = setInterval(() => {
-      if (probe()) {
-        clearInterval(poll)
-        resolve(true)
-      } else if (Date.now() - t0 > Math.max(0, timeoutMs)) {
-        clearInterval(poll)
-        resolve(false)
-      }
-    }, 300)
+  /** Reconcile the upstream set with the manager's ready targets. */
+  const sync = () => {
+    if (stopped()) return
+    const ready = kilo.readyTargets()
+    const readyKeys = new Set(ready.map((t) => t.key))
+    for (const key of [...upstreams.keys()]) if (!readyKeys.has(key)) disconnect(key)
+    const now = Date.now()
+    for (const target of ready) {
+      if (upstreams.has(target.key)) continue
+      if ((blockedUntil.get(target.key) ?? 0) > now) continue
+      connect(target.key, target.url, target.authHeader())
+    }
+  }
+  const syncTimer = setInterval(sync, SYNC_TICK_MS)
+  sync()
+
+  const finish = () => {
+    clearInterval(keepAlive)
+    clearInterval(syncTimer)
+    for (const up of [...upstreams.values()]) up.abort.abort()
+    upstreams.clear()
+    done()
+  }
+  res.on("close", () => {
+    dbg("res closed")
+    finish()
   })
+  req.on("close", () => {
+    dbg("req closed")
+    finish()
+  })
+
+  await doneP
 }
 
 function sseHeaders(res: Response) {

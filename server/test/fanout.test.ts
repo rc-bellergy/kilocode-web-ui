@@ -168,3 +168,106 @@ describe("multi-target fan-out (Phase 1)", () => {
     expect(projects.length).toBeGreaterThan(0)
   })
 })
+
+describe("SSE multiplexer (Phase 2)", () => {
+  function waitFor(probe: () => boolean, timeoutMs = 10_000): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const t0 = Date.now()
+      const tick = () => {
+        if (probe()) return resolve()
+        if (Date.now() - t0 > timeoutMs) return reject(new Error("waitFor timeout"))
+        setTimeout(tick, 50)
+      }
+      tick()
+    })
+  }
+
+  async function readUntil(reader: ReadableStreamDefaultReader<Uint8Array>, needle: string, tries = 40): Promise<boolean> {
+    const decoder = new TextDecoder()
+    let buf = ""
+    for (let i = 0; i < tries; i++) {
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise<undefined>((r) => setTimeout(() => r(undefined), 500)),
+      ])
+      if (!chunk?.value) break
+      buf += decoder.decode(chunk.value)
+      if (buf.includes(needle)) return true
+    }
+    return false
+  }
+
+  async function openStream(): Promise<{ reader: ReadableStreamDefaultReader<Uint8Array>; ac: AbortController }> {
+    const ac = new AbortController()
+    const res = await fetch(`${base}/api/kilo/event`, {
+      headers: { cookie, accept: "text/event-stream" },
+      signal: ac.signal,
+    })
+    expect(res.status).toBe(200)
+    expect(res.headers.get("content-type")).toContain("text/event-stream")
+    return { reader: res.body!.getReader(), ac }
+  }
+
+  it("connects one upstream per target and pushes cross-target events", async () => {
+    const { reader, ac } = await openStream()
+    try {
+      expect(await readUntil(reader, "server.connected")).toBe(true)
+      await waitFor(() => mockA.state.sseClients === 1 && mockB.state.sseClients === 1)
+
+      // An event emitted on ANOTHER window's serve process must reach the
+      // client through the multiplexed stream (the core Phase 2 property).
+      mockB.emit("permission.asked", { id: "per_mux_test", sessionID: "ses_b", permission: "bash" }, null)
+      expect(await readUntil(reader, "per_mux_test")).toBe(true)
+    } finally {
+      ac.abort()
+    }
+    await waitFor(() => mockA.state.sseClients === 0 && mockB.state.sseClients === 0)
+  })
+
+  it("survives a target dropping out and reconnects when it returns", async () => {
+    const { reader, ac } = await openStream()
+    try {
+      expect(await readUntil(reader, "server.connected")).toBe(true)
+      await waitFor(() => mockB.state.sseClients === 1)
+
+      // Window closed: B leaves the manifest → its upstream drops, the
+      // client stream must stay alive and keep receiving from A.
+      writeManifest([])
+      kilo.retryNow()
+      await waitFor(() => mockB.state.sseClients === 0)
+      mockA.emit("session.status", { sessionID: "ses_survive", status: { type: "busy" } }, null)
+      expect(await readUntil(reader, "ses_survive")).toBe(true)
+
+      // Window reopened: B returns and its events flow again.
+      writeManifest([{ pid: 4242, port: mockB.kiloPort, password: "b-secret" }])
+      kilo.retryNow()
+      await waitFor(() => mockB.state.sseClients === 1)
+      mockB.emit("session.status", { sessionID: "ses_back", status: { type: "busy" } }, null)
+      expect(await readUntil(reader, "ses_back")).toBe(true)
+    } finally {
+      ac.abort()
+    }
+    await waitFor(() => mockA.state.sseClients === 0 && mockB.state.sseClients === 0)
+  })
+
+  // Last test in the file on purpose: kills the env target (mockA) and the
+  // manifest target is left out, so nothing remains to multiplex.
+  it("ends the client stream when every target dies", async () => {
+    const { reader, ac } = await openStream()
+    expect(await readUntil(reader, "server.connected")).toBe(true)
+    await waitFor(() => mockA.state.sseClients === 1)
+
+    writeManifest([]) // drop B
+    kilo.retryNow()
+    await waitFor(() => mockB.state.sseClients === 0)
+    await mockA.close() // drop the env target the hard way
+
+    // The mux must end the client response (browser then reconnects).
+    const chunk = await Promise.race([
+      reader.read(),
+      new Promise<undefined>((r) => setTimeout(() => r(undefined), 10_000)),
+    ])
+    expect(chunk?.done).toBe(true)
+    ac.abort()
+  })
+})
