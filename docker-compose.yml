@@ -11,9 +11,9 @@ services:
       # empty host IP would otherwise silently publish on ALL interfaces.
       # ZEROTIER_IP_2 (second ZeroTier network) is optional: unset/empty falls
       # back to the 127.0.0.2 loopback alias, never to 0.0.0.0.
-      - "127.0.0.1:3100:3100"
-      - "${ZEROTIER_IP:?ZEROTIER_IP must be set in .env (see .env.example)}:3100:3100"
-      - "${ZEROTIER_IP_2:-127.0.0.2}:3100:3100"
+      - "127.0.0.1:5050:3100"
+      - "${ZEROTIER_IP:?ZEROTIER_IP must be set in .env (see .env.example)}:5050:3100"
+      - "${ZEROTIER_IP_2:-127.0.0.2}:5050:3100"
     env_file: .env
     environment:
       # Container viewpoint: kilo serve runs on the host (attach mode).
