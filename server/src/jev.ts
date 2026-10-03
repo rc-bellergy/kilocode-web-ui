@@ -244,16 +244,29 @@ function parseAnswers(value: unknown): JevScores | null {
   return out
 }
 
-/** Classify calls are serialized: one in-flight router request at a time. */
-let classifyQueue: Promise<unknown> = Promise.resolve()
+/**
+ * Router requests run with BOUNDED parallelism (JEV_CONCURRENCY, default 3).
+ * Phase 1 fans pending permissions in from every kilo serve process, so with
+ * a strict one-at-a-time mutex each approval's classification queued behind
+ * every other window's and approval latency grew with window count — bounded
+ * concurrency keeps it flat while staying gentle on the requesty plan.
+ */
+let classifyInFlight = 0
+const classifyWaiters: (() => void)[] = []
 
-function runSerial<T>(job: () => Promise<T>): Promise<T> {
-  const next = classifyQueue.then(job, job)
-  classifyQueue = next.then(
-    () => undefined,
-    () => undefined,
-  )
-  return next
+async function withClassifySlot<T>(env: NodeJS.ProcessEnv, job: () => Promise<T>): Promise<T> {
+  const v = Number(env.JEV_CONCURRENCY)
+  const limit = Number.isFinite(v) && v >= 1 ? Math.floor(v) : 3
+  if (classifyInFlight >= limit) {
+    await new Promise<void>((resolve) => classifyWaiters.push(resolve))
+  }
+  classifyInFlight++
+  try {
+    return await job()
+  } finally {
+    classifyInFlight--
+    classifyWaiters.shift()?.()
+  }
 }
 
 function timeoutMs(env: NodeJS.ProcessEnv): number {
@@ -274,7 +287,7 @@ export async function classifyScores(
   const limit = timeoutMs(env)
   const base = (env.JEV_API_URL || JEV_API_URL_DEFAULT).replace(/\/+$/, "")
   const modelId = env.JEV_MODEL_ID || JEV_MODEL_ID
-  return runSerial(async () => {
+  return withClassifySlot(env, async () => {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), limit)
     try {

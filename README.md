@@ -40,6 +40,7 @@ A self-hosted web app for using [Kilo Code](https://kilo.ai) in the browser. The
    | `KILO_WEB_PASSWORD` | Web login password (defaults to `kilo` with a log warning if unset; always set this for public deploys) |
    | `KILO_SERVER_PASSWORD` | Optional fallback: Basic auth password for kilo serve, used only before the watcher has written `secrets/kilo_server_password` |
    | `ZEROTIER_IP` | Local ZeroTier interface IP; compose binds the port to it (**required** — `docker compose up` fails if unset/empty, so the port never ends up on 0.0.0.0) |
+   | `ZEROTIER_IP_2` | Optional IP on a second ZeroTier network; compose publishes the port there too (unset = harmless loopback fallback, never 0.0.0.0) |
    | `ALLOWED_IPS` | IP allowlist for native runs, e.g. `127.0.0.1,::1,203.0.113.0/24` |
    | `KILO_SERVE_PORT` | Optional, kilo serve port (default `4096`); `kilo-password-watch.sh` and compose's `KILO_SERVER_URL` follow it |
 
@@ -62,7 +63,7 @@ A self-hosted web app for using [Kilo Code](https://kilo.ai) in the browser. The
 URLs:
 
 - Local: `http://127.0.0.1:3100` or `http://kilocode-web.orb.local`
-- Other ZeroTier devices (phone, etc.): `http://<ZEROTIER_IP>:3100`
+- Other ZeroTier devices (phone, etc.): `http://<ZEROTIER_IP>:3100` (and `http://<ZEROTIER_IP_2>:3100` when `ZEROTIER_IP_2` is set)
 
 Common commands:
 
@@ -87,6 +88,7 @@ The backend loads the repo root `.env` on start; **real environment variables al
 | `KILO_SERVERS_FILE` | – | Manifest of every running kilo serve (`[{pid, port, password}]`, written by `scripts/kilo-password-watch.sh`; compose: `/app/secrets/kilo_servers.json`). The env `KILO_SERVER_URL` target is always tracked; manifest entries add the other VS Code windows' serve processes for the per-process state fan-out |
 | `COOKIE_SECURE` | `0` | Set to `1` when serving over HTTPS |
 | `ZEROTIER_IP` | – | Used by compose for port binding |
+| `ZEROTIER_IP_2` | `127.0.0.2` | Optional second ZeroTier IP for compose port binding |
 | `REQUESTY_JEV_KEY` | – | requesty.ai router API key for Jev auto-approve; unset = feature off |
 | `JEV_API_URL` | `https://router.requesty.ai/v1` | OpenAI-compatible router base URL for Jev |
 | `JEV_MODEL_ID` | `typesafe/jev-1.13.0` | Jev model id on the router (version pinned deliberately) |
@@ -170,7 +172,7 @@ Last eval summary (2026-09-21, reworded questions v2, `typesafe/jev-1.13.0` via 
 
 ## Security
 
-- **Network layer (Docker)**: the port is only published on `127.0.0.1` + the ZeroTier interface; LAN access to 3100 gets connection refused. Inside the container, compose overrides `ALLOWED_IPS` to empty (from the container, every client IP looks like the OrbStack gateway, so an allowlist is useless there); the defense is port binding.
+- **Network layer (Docker)**: the port is only published on `127.0.0.1` + the ZeroTier interface(s) (`ZEROTIER_IP`, optional `ZEROTIER_IP_2`); LAN access to 3100 gets connection refused. Inside the container, compose overrides `ALLOWED_IPS` to empty (from the container, every client IP looks like the OrbStack gateway, so an allowlist is useless there); the defense is port binding.
 - **App layer (native)**: when running via `npm start` directly, client IPs are real, the `ALLOWED_IPS` allowlist fully applies, and IPs not listed get 403.
 - **Auth**: `KILO_WEB_PASSWORD` defaults to `kilo` (with a startup warning) if unset; always set it for public deploys. The host's kilo serve requires Basic auth and binds only to `127.0.0.1`, so it is not exposed to the LAN.
 - **Secrets**: `.env` is gitignored; secrets are never baked into the Docker image. The live kilo serve password file (written by the watcher, `~/.config/kilocode-web/secrets` on macOS — outside the repo) sits in a mode-700 directory as a mode-600 file, and the container mounts it read-only.
