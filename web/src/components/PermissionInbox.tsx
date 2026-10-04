@@ -1,52 +1,8 @@
 import { useEffect, useState } from "react"
 import { createPortal } from "react-dom"
 import { useStore } from "../store"
-import type { JevVerdict } from "../lib/types"
+import JevAssessment from "./JevAssessment"
 import QuestionForm from "./QuestionForm"
-
-function jevBadgeNode(
-  verdict: JevVerdict | "unavailable" | undefined,
-  autoApprove: boolean,
-  level: "low+medium" | "low",
-) {
-  if (verdict === undefined) {
-    return <span className="mt-2 inline-block rounded bg-zinc-800 px-2 py-0.5 text-xs text-zinc-400">Jev assessing…</span>
-  }
-  if (verdict === "unavailable") {
-    return (
-      <span className="mt-2 inline-block rounded bg-zinc-800 px-2 py-0.5 text-xs text-zinc-400">
-        Jev unavailable — manual approval needed
-      </span>
-    )
-  }
-  if (verdict.source === "blocklist") {
-    return (
-      <span className="mt-2 inline-block rounded bg-red-500/15 px-2 py-0.5 text-xs text-red-300">
-        Blocked by safety list ({verdict.blockedBy}) — needs your approval
-      </span>
-    )
-  }
-  const auto = autoApprove && (verdict.risk === "low" || (level === "low+medium" && verdict.risk === "medium"))
-  if (verdict.risk === "high" || !auto) {
-    if (verdict.risk === "high") {
-      return (
-        <span className="mt-2 inline-block rounded bg-red-500/15 px-2 py-0.5 text-xs font-semibold text-red-300">
-          AI categorised this request &ldquo;HIGH&rdquo; risk! Needs your approval
-        </span>
-      )
-    }
-    return (
-      <span className="mt-2 inline-block rounded bg-amber-500/15 px-2 py-0.5 text-xs text-amber-300">
-        Jev: {verdict.risk} risk — needs your approval
-      </span>
-    )
-  }
-  return (
-    <span className="mt-2 inline-block rounded bg-emerald-500/15 px-2 py-0.5 text-xs text-emerald-300">
-      Jev: {verdict.risk} risk — auto-approved
-    </span>
-  )
-}
 
 export default function PermissionInbox() {
   const permissions = useStore((s) => s.permissions)
@@ -228,9 +184,7 @@ export default function PermissionInbox() {
                   <div key={p.id} className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
                     <div className="text-sm font-semibold text-amber-300">{p.permission}</div>
                     <div className="mt-0.5 truncate text-xs text-zinc-500">{sessionTitle(p.sessionID)}</div>
-                    {typeof p.metadata?.command === "string" && jevAutoApprove && (jevVerdicts[p.id] !== undefined || jevAvailable !== false) && (
-                      <div>{jevBadgeNode(jevVerdicts[p.id], jevAutoApprove, jevAutoLevel)}</div>
-                    )}
+                    {typeof p.metadata?.command === "string" && <JevAssessment requestID={p.id} />}
                     {p.patterns.length > 0 && (
                       <div className="mt-2 flex flex-wrap gap-1.5">
                         {p.patterns.map((pat) => (

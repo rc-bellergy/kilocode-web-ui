@@ -17,6 +17,9 @@ let stubMode: "ok" | "badjson" | "http500" | "slow" = "ok"
 let stubSlowMs = 2000
 let stubBodies: string[] = []
 let stubAuths: (string | undefined)[] = []
+let stubPaths: string[] = []
+let stubArrivals: number[] = []
+let stubContent: string | null = null
 
 const ENV_KEYS = [
   "REQUESTY_JEV_KEY",
@@ -32,6 +35,11 @@ const ENV_KEYS = [
   "JEV_T_LOW_DESTROYS",
   "JEV_T_LOW_LEAKS",
   "JEV_T_LOW_GLOBAL",
+  "JEV_ANALYZE_URL",
+  "JEV_ANALYZE_MODEL",
+  "JEV_ANALYZE_TIMEOUT_MS",
+  "JEV_ANALYZE_CONCURRENCY",
+  "JEV_ANALYZE_MOCK",
 ] as const
 let savedEnv: Record<string, string | undefined> = {}
 
@@ -52,6 +60,9 @@ function startStub(): Promise<string> {
   stubSlowMs = 2000
   stubBodies = []
   stubAuths = []
+  stubPaths = []
+  stubArrivals = []
+  stubContent = null
   stubServer = http.createServer((req, res) => {
     res.on("error", () => {
       /* client (fetch abort) may be gone before the slow reply lands */
@@ -63,18 +74,21 @@ function startStub(): Promise<string> {
     req.on("end", () => {
       stubBodies.push(body)
       stubAuths.push(req.headers.authorization)
+      stubPaths.push(req.url ?? "")
+      stubArrivals.push(Date.now())
       if (stubMode === "http500") {
         res.writeHead(500, { "content-type": "application/json" })
         res.end(JSON.stringify({ error: { message: "stub exploded" } }))
         return
       }
+      const content = stubMode === "badjson" ? "not json at all" : (stubContent ?? JSON.stringify(STUB_SCORES))
       if (stubMode === "slow") {
         const late = setTimeout(() => {
           res.writeHead(200, { "content-type": "application/json" })
           res.end(
             JSON.stringify({
               model: "stub-model",
-              choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify(STUB_SCORES) } }],
+              choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }],
             }),
           )
         }, stubSlowMs)
@@ -82,7 +96,6 @@ function startStub(): Promise<string> {
         return
       }
       res.writeHead(200, { "content-type": "application/json" })
-      const content = stubMode === "badjson" ? "not json at all" : JSON.stringify(STUB_SCORES)
       res.end(
         JSON.stringify({
           model: "stub-model",
@@ -114,6 +127,14 @@ async function loginCookie(): Promise<string> {
 
 async function classify(cookie: string, body: unknown): Promise<Response> {
   return fetch(`${base}/api/jev/classify`, {
+    method: "POST",
+    headers: { "content-type": "application/json", cookie },
+    body: JSON.stringify(body),
+  })
+}
+
+async function analyze(cookie: string, body: unknown): Promise<Response> {
+  return fetch(`${base}/api/jev/analyze`, {
     method: "POST",
     headers: { "content-type": "application/json", cookie },
     body: JSON.stringify(body),
@@ -355,7 +376,7 @@ describe("POST /api/jev/classify", () => {
     await classify(cookie, { requestID: "per_a1", command: "ls -la" })
     const lines = auditLines()
     expect(lines).toHaveLength(1)
-    expect(lines[0]).toMatchObject({ requestID: "per_a1", risk: "low", source: "mock" })
+    expect(lines[0]).toMatchObject({ requestID: "per_a1", risk: "low", source: "mock", kind: "classify" })
     expect(typeof lines[0].time).toBe("string")
     expect(lines[0].scores).toEqual(LOW_SCORES)
   })
@@ -378,5 +399,155 @@ describe("POST /api/jev/classify", () => {
     }
     expect(fs.existsSync(path.join(dataDir, "jev-audit.jsonl.1"))).toBe(true)
     expect(fs.statSync(path.join(dataDir, "jev-audit.jsonl")).size).toBeLessThanOrEqual(400)
+  })
+})
+
+describe("POST /api/jev/analyze", () => {
+  it("validates the body", async () => {
+    const cookie = await loginCookie()
+    expect((await analyze(cookie, {})).status).toBe(400)
+    expect((await analyze(cookie, { requestID: "per_1" })).status).toBe(400)
+    expect((await analyze(cookie, { requestID: "", command: "ls" })).status).toBe(400)
+    expect((await analyze(cookie, { requestID: "per_1", command: "   " })).status).toBe(400)
+    expect((await analyze(cookie, { requestID: "per_1", command: "x".repeat(8193) })).status).toBe(400)
+  })
+
+  it("JEV_ANALYZE_MOCK rates known shapes without touching Ollama", async () => {
+    process.env.JEV_ANALYZE_MOCK = "1"
+    const cookie = await loginCookie()
+    const high = (await (await analyze(cookie, { requestID: "per_an1", command: "sudo systemctl restart foo" }))
+      .json()) as { explanation: string; risk: string; model: string }
+    expect(high).toMatchObject({ explanation: "Mock analysis: destructive command", risk: "high" })
+    expect(high.model).toContain("(mock)")
+    const medium = (await (await analyze(cookie, { requestID: "per_an2", command: "gh auth switch -u x" }))
+      .json()) as { risk: string }
+    expect(medium.risk).toBe("medium")
+    const low = (await (await analyze(cookie, { requestID: "per_an3", command: "ls -la" })).json()) as { risk: string }
+    expect(low.risk).toBe("low")
+    expect(stubBodies).toHaveLength(0)
+  })
+
+  it("JEV_ANALYZE_MOCK delays the slow-analyze marker (e2e race support)", async () => {
+    process.env.JEV_ANALYZE_MOCK = "1"
+    const cookie = await loginCookie()
+    const t0 = Date.now()
+    const res = await analyze(cookie, { requestID: "per_an4", command: "echo slow-analyze" })
+    expect(res.status).toBe(200)
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(1_100)
+  })
+
+  it("calls Ollama and parses strict JSON with Chinese risk words", async () => {
+    process.env.JEV_ANALYZE_URL = stubUrl
+    stubContent = '{"explanation":"列出目錄內容","risk":"高"}'
+    const cookie = await loginCookie()
+    const res = await analyze(cookie, { requestID: "per_an5", sessionID: "ses_1", command: "ls" })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { explanation: string; risk: string; model: string }
+    expect(body).toMatchObject({ explanation: "列出目錄內容", risk: "high", model: "stub-model" })
+    // OpenAI-compatible call shape: /v1 path, system prompt + command as user.
+    expect(stubPaths[0]).toBe("/v1/chat/completions")
+    expect(stubBodies[0]).toContain("繁體中文")
+    expect(stubBodies[0]).toContain('"role":"system"')
+    expect(stubBodies[0]).toContain('"ls"')
+    expect(stubBodies[0]).toContain('"stream":false')
+    expect(stubBodies[0]).not.toContain("response_format")
+  })
+
+  it("parses fenced JSON and english risk words", async () => {
+    process.env.JEV_ANALYZE_URL = stubUrl
+    stubContent = '```json\n{"explanation":"changes global state","risk":"MEDIUM"}\n```'
+    const cookie = await loginCookie()
+    const body = (await (await analyze(cookie, { requestID: "per_an6", command: "npm install" })).json()) as {
+      explanation: string
+      risk: string
+    }
+    expect(body).toMatchObject({ explanation: "changes global state", risk: "medium" })
+  })
+
+  it("keeps the explanation but nulls an unrecognized risk value", async () => {
+    process.env.JEV_ANALYZE_URL = stubUrl
+    stubContent = '{"explanation":"列出檔案","risk":"extreme"}'
+    const cookie = await loginCookie()
+    const body = (await (await analyze(cookie, { requestID: "per_an7", command: "ls" })).json()) as {
+      explanation: string
+      risk: string | null
+    }
+    expect(body.explanation).toBe("列出檔案")
+    expect(body.risk).toBeNull()
+  })
+
+  it("degrades to the whole text with null risk on unparseable replies", async () => {
+    process.env.JEV_ANALYZE_URL = stubUrl
+    stubContent = "這不是JSON，只是一段解釋文字"
+    const cookie = await loginCookie()
+    const body = (await (await analyze(cookie, { requestID: "per_an8", command: "ls" })).json()) as {
+      explanation: string
+      risk: string | null
+    }
+    expect(body.explanation).toBe("這不是JSON，只是一段解釋文字")
+    expect(body.risk).toBeNull()
+  })
+
+  it("502 when Ollama returns HTTP 500", async () => {
+    process.env.JEV_ANALYZE_URL = stubUrl
+    stubMode = "http500"
+    const cookie = await loginCookie()
+    const res = await analyze(cookie, { requestID: "per_an9", command: "ls" })
+    expect(res.status).toBe(502)
+    expect(await res.text()).toContain("ollama HTTP 500")
+  })
+
+  it("504 when the analysis exceeds JEV_ANALYZE_TIMEOUT_MS", async () => {
+    process.env.JEV_ANALYZE_URL = stubUrl
+    stubMode = "slow"
+    stubSlowMs = 4000
+    process.env.JEV_ANALYZE_TIMEOUT_MS = "300"
+    const cookie = await loginCookie()
+    const res = await analyze(cookie, { requestID: "per_an10", command: "ls" })
+    expect(res.status).toBe(504)
+    const [entry] = auditLines()
+    expect(entry.kind).toBe("analyze")
+    expect(entry.error).toBeDefined()
+  })
+
+  it("redacts secrets before Ollama and the audit log", async () => {
+    process.env.JEV_ANALYZE_URL = stubUrl
+    stubContent = '{"explanation":"輸出","risk":"低"}'
+    const cookie = await loginCookie()
+    const secret = "ghp_abcdef0123456789abcdef0123456789abcd"
+    await analyze(cookie, { requestID: "per_an11", command: `echo ${secret} && ls` })
+    expect(stubBodies[0]).toContain("«redacted»")
+    expect(stubBodies[0]).not.toContain(secret)
+    const [entry] = auditLines()
+    expect(entry.requestID).toBe("per_an11")
+    expect(String(entry.command)).toContain("«redacted»")
+    expect(String(entry.command)).not.toContain(secret)
+  })
+
+  it("audits analyze entries with kind analyze", async () => {
+    process.env.JEV_ANALYZE_MOCK = "1"
+    const cookie = await loginCookie()
+    await analyze(cookie, { requestID: "per_an12", sessionID: "ses_1", command: "gh auth switch -u x" })
+    const [entry] = auditLines()
+    expect(entry).toMatchObject({ kind: "analyze", requestID: "per_an12", risk: "medium", source: "mock" })
+    expect(String(entry.explanation)).toContain("Mock analysis")
+    expect(typeof entry.model).toBe("string")
+  })
+
+  it("serializes concurrent analyses (JEV_ANALYZE_CONCURRENCY default 1)", async () => {
+    process.env.JEV_ANALYZE_URL = stubUrl
+    stubMode = "slow"
+    stubSlowMs = 400
+    stubContent = '{"explanation":"x","risk":"低"}'
+    const cookie = await loginCookie()
+    const [a, b] = await Promise.all([
+      analyze(cookie, { requestID: "per_an13", command: "ls" }),
+      analyze(cookie, { requestID: "per_an14", command: "pwd" }),
+    ])
+    expect(a.status).toBe(200)
+    expect(b.status).toBe(200)
+    // The second request only reaches the stub after the first completed.
+    expect(stubArrivals).toHaveLength(2)
+    expect(stubArrivals[1] - stubArrivals[0]).toBeGreaterThanOrEqual(300)
   })
 })

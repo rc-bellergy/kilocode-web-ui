@@ -202,6 +202,13 @@ export interface JevStatus {
   mock: boolean
 }
 
+/** Local-model second opinion (server/src/jev.ts analyze contract). */
+export interface JevAnalysis {
+  explanation: string
+  risk: "high" | "medium" | "low" | null
+  model?: string
+}
+
 export interface KiloEvent {
   id: string
   type: string

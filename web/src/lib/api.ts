@@ -114,6 +114,12 @@ export const api = {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
       }),
+    jevAnalyze: (payload: { requestID: string; sessionID?: string; command: string }) =>
+      json<import("./types").JevAnalysis>("/api/jev/analyze", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
   },
   put: {
     favourites: (list: import("./types").Favourite[]) =>

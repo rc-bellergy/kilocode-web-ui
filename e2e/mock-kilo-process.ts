@@ -134,8 +134,10 @@ export async function startBackend(): Promise<void> {
         COOKIE_SECURE: "0",
         KILO_SERVER_PASSWORD: "",
         // Deterministic Jev scores for the auto-approve specs; the feature is
-        // default-off so all other suites are unaffected.
+        // default-off so all other suites are unaffected. JEV_ANALYZE_MOCK
+        // gives the local-model second opinion the same determinism.
         JEV_MOCK: "1",
+        JEV_ANALYZE_MOCK: "1",
         REQUESTY_JEV_KEY: "",
       },
     },

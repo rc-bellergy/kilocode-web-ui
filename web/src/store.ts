@@ -6,6 +6,7 @@ import type {
   Agent,
   Favourite,
   Health,
+  JevAnalysis,
   JevVerdict,
   KiloEvent,
   Message,
@@ -66,6 +67,8 @@ interface AppState {
   jevAvailable: boolean | null
   jevUnavailableReason: string | null
   jevVerdicts: Record<string, JevVerdict | "unavailable">
+  // local-model second opinions for commands Jev did NOT auto-approve
+  jevAnalyses: Record<string, JevAnalysis | "analyzing" | "unavailable">
 
   // permission cards hidden from the inbox drawer (in-memory; the underlying
   // request stays pending and the card returns on page reload)
@@ -148,17 +151,20 @@ function loadJevAutoLevel(): "low+medium" | "low" {
   }
 }
 
-/** Drop verdict entries whose permission is no longer pending. */
+/** Drop verdict/analysis entries whose permission is no longer pending. */
 function pruneJevVerdicts(
-  s: Pick<AppState, "jevVerdicts">,
+  s: Pick<AppState, "jevVerdicts" | "jevAnalyses">,
   permissions: PermissionRequest[],
 ): Partial<AppState> | null {
   const live = new Set(permissions.map((p) => p.id))
-  const stale = Object.keys(s.jevVerdicts).filter((id) => !live.has(id))
-  if (stale.length === 0) return null
-  const next = { ...s.jevVerdicts }
-  for (const id of stale) delete next[id]
-  return { jevVerdicts: next }
+  const staleVerdicts = Object.keys(s.jevVerdicts).filter((id) => !live.has(id))
+  const staleAnalyses = Object.keys(s.jevAnalyses).filter((id) => !live.has(id))
+  if (staleVerdicts.length === 0 && staleAnalyses.length === 0) return null
+  const nextVerdicts = { ...s.jevVerdicts }
+  for (const id of staleVerdicts) delete nextVerdicts[id]
+  const nextAnalyses = { ...s.jevAnalyses }
+  for (const id of staleAnalyses) delete nextAnalyses[id]
+  return { jevVerdicts: nextVerdicts, jevAnalyses: nextAnalyses }
 }
 
 /** Drop dismissed entries whose permission is no longer pending. */
@@ -300,6 +306,7 @@ export const useStore = create<AppState>((set, get) => ({
   jevAvailable: null,
   jevUnavailableReason: null,
   jevVerdicts: {},
+  jevAnalyses: {},
   dismissedPermissions: {},
 
   async init() {
@@ -826,6 +833,8 @@ let sseErrorCount = 0
 const jevClassifying = new Set<string>()
 /** Consecutive classification failures; >= 3 circuit-breaks until reload. */
 let jevFailStreak = 0
+/** requestIDs with a local-model analysis in flight (dedupe across triggers). */
+const jevAnalyzing = new Set<string>()
 
 function jevAutoApprovable(risk: "low" | "medium" | "high", level: "low+medium" | "low"): boolean {
   return risk === "low" || (level === "low+medium" && risk === "medium")
@@ -840,9 +849,13 @@ function jevReevaluate(get: () => AppState): void {
   for (const p of permissions) {
     const verdict = jevVerdicts[p.id]
     if (!verdict || verdict === "unavailable") continue
+    const command = typeof p.metadata?.command === "string" ? p.metadata.command : ""
     if (jevAutoApprovable(verdict.risk, jevAutoLevel)) {
-      const command = typeof p.metadata?.command === "string" ? p.metadata.command : ""
       void autoReplyJev(get, p.id, verdict.risk, command)
+    } else if (command.trim()) {
+      // e.g. Low + Medium → Low only: the mediums that stayed behind never
+      // got a second opinion at classify time — fill them in now.
+      void analyzeJevPermission(get, p.id, p.sessionID, command)
     }
   }
 }
@@ -865,6 +878,10 @@ async function classifyJevPermission(
       return
     }
     useStore.setState((s) => ({ jevVerdicts: { ...s.jevVerdicts, [requestID]: verdict } }))
+    // Not auto-approvable: fire the local-model second opinion (advisory
+    // only; never blocks or affects the reply path). If the permission is
+    // answered while the analysis is in flight, pruneJevVerdicts cleans up.
+    if (jevAutoApprove) void analyzeJevPermission(get, requestID, sessionID, command)
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) return
     useStore.setState((s) => ({ jevVerdicts: { ...s.jevVerdicts, [requestID]: "unavailable" } }))
@@ -874,6 +891,32 @@ async function classifyJevPermission(
     }
   } finally {
     jevClassifying.delete(requestID)
+  }
+}
+
+/**
+ * Ask the local Ollama model (via the backend) for a plain-Chinese
+ * explanation + risk chip shown on the approval card. Cosmetic on failure —
+ * the card shows "unavailable" and the approval flow is untouched; there is
+ * deliberately no fail-streak circuit-breaker (unlike classification).
+ */
+async function analyzeJevPermission(
+  get: () => AppState,
+  requestID: string,
+  sessionID: string | undefined,
+  command: string,
+): Promise<void> {
+  if (jevAnalyzing.has(requestID) || get().jevAnalyses[requestID] !== undefined) return
+  jevAnalyzing.add(requestID)
+  useStore.setState((s) => ({ jevAnalyses: { ...s.jevAnalyses, [requestID]: "analyzing" } }))
+  try {
+    const analysis = await api.post.jevAnalyze({ requestID, sessionID, command })
+    useStore.setState((s) => ({ jevAnalyses: { ...s.jevAnalyses, [requestID]: analysis } }))
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) return
+    useStore.setState((s) => ({ jevAnalyses: { ...s.jevAnalyses, [requestID]: "unavailable" } }))
+  } finally {
+    jevAnalyzing.delete(requestID)
   }
 }
 
