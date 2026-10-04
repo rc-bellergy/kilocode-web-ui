@@ -165,87 +165,92 @@ function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
 
       {sessionPermissions.length > 0 && (
         <div className="space-y-3 border-t border-amber-500/30 py-3">
-          {sessionPermissions.map((p) => (
-            <div key={p.id} className="relative rounded-xl border border-amber-500/50 bg-amber-500/5 p-3">
-              <button
-                onClick={() => dismissPermission(p.id)}
-                title="Dismiss — hide this card from the session; the request stays pending in the permission inbox and returns on reload"
-                aria-label="Dismiss permission request"
-                className="absolute right-2 top-2 rounded-md p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-100"
-              >
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <path d="M18 6 6 18M6 6l12 12" />
-                </svg>
-              </button>
-              <div className="flex items-center gap-2 pr-6">
-                <span className="size-2 animate-pulse rounded-full bg-amber-400" />
-                <span className="text-sm font-semibold text-amber-300">
-                  Agent needs approval — {p.permission}
-                </span>
-              </div>
-              {p.patterns.length > 0 && (
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {p.patterns.map((pat) => (
-                    <code key={pat} className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-sky-300">
-                      {pat}
-                    </code>
-                  ))}
+          {sessionPermissions.map((p) => {
+            const description = typeof p.metadata?.description === "string" && p.metadata.description.trim() ? p.metadata.description : null
+            const command = typeof p.metadata?.command === "string" ? p.metadata.command : null
+            const body = description ?? command
+            return (
+              <div key={p.id} className="relative rounded-xl border border-amber-500/50 bg-amber-500/5 p-3">
+                <button
+                  onClick={() => dismissPermission(p.id)}
+                  title="Dismiss — hide this card from the session; the request stays pending in the permission inbox and returns on reload"
+                  aria-label="Dismiss permission request"
+                  className="absolute right-2 top-2 rounded-md p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-100"
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path d="M18 6 6 18M6 6l12 12" />
+                  </svg>
+                </button>
+                <div className="flex items-center gap-2 pr-6">
+                  <span className="size-2 animate-pulse rounded-full bg-amber-400" />
+                  <span className="text-sm font-semibold text-amber-300">
+                    Agent needs approval — {p.permission}
+                  </span>
                 </div>
-              )}
-              {typeof p.metadata?.command === "string" && (
-                <pre className="mt-2 overflow-x-auto rounded-lg bg-zinc-950 p-2 text-xs text-zinc-300">
-                  {p.metadata.command}
-                </pre>
-              )}
-              {rejecting === p.id ? (
-                <div className="mt-3">
-                  <textarea
-                    value={feedback}
-                    onChange={(e) => setFeedback(e.target.value)}
-                    placeholder="Optional feedback for the agent…"
-                    rows={2}
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-sm outline-none focus:border-sky-500"
-                  />
-                  <div className="mt-2 flex justify-end gap-2 text-xs">
-                    <button onClick={() => setRejecting(null)} className="text-zinc-400 hover:text-zinc-200">
-                      Cancel
+                {p.patterns.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {p.patterns.map((pat) => (
+                      <code key={pat} className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-sky-300">
+                        {pat}
+                      </code>
+                    ))}
+                  </div>
+                )}
+                {body !== null && (
+                  <pre className="mt-2 overflow-x-auto rounded-lg bg-zinc-950 p-2 text-xs text-zinc-300">
+                    {body}
+                  </pre>
+                )}
+                {rejecting === p.id ? (
+                  <div className="mt-3">
+                    <textarea
+                      value={feedback}
+                      onChange={(e) => setFeedback(e.target.value)}
+                      placeholder="Optional feedback for the agent…"
+                      rows={2}
+                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-sm outline-none focus:border-sky-500"
+                    />
+                    <div className="mt-2 flex justify-end gap-2 text-xs">
+                      <button onClick={() => setRejecting(null)} className="text-zinc-400 hover:text-zinc-200">
+                        Cancel
+                      </button>
+                      <button
+                        onClick={() => void reply(p.id, "reject")}
+                        disabled={busyPerm === p.id}
+                        className="rounded bg-red-500/90 px-2.5 py-1.5 font-medium text-white hover:bg-red-500 disabled:opacity-40"
+                      >
+                        Send rejection
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mt-3 flex gap-2 text-xs">
+                    <button
+                      onClick={() => void reply(p.id, "once")}
+                      disabled={busyPerm === p.id}
+                      className="flex-1 rounded-lg bg-emerald-500/90 py-1.5 font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-40"
+                    >
+                      Approve
                     </button>
                     <button
-                      onClick={() => void reply(p.id, "reject")}
+                      onClick={() => void reply(p.id, "always")}
                       disabled={busyPerm === p.id}
-                      className="rounded bg-red-500/90 px-2.5 py-1.5 font-medium text-white hover:bg-red-500 disabled:opacity-40"
+                      className="flex-1 rounded-lg border border-emerald-500/40 py-1.5 font-medium text-emerald-300 transition hover:bg-emerald-500/10 disabled:opacity-40"
                     >
-                      Send rejection
+                      Always allow
+                    </button>
+                    <button
+                      onClick={() => setRejecting(p.id)}
+                      disabled={busyPerm === p.id}
+                      className="flex-1 rounded-lg border border-red-500/40 py-1.5 font-medium text-red-300 transition hover:bg-red-500/10 disabled:opacity-40"
+                    >
+                      Reject
                     </button>
                   </div>
-                </div>
-              ) : (
-                <div className="mt-3 flex gap-2 text-xs">
-                  <button
-                    onClick={() => void reply(p.id, "once")}
-                    disabled={busyPerm === p.id}
-                    className="flex-1 rounded-lg bg-emerald-500/90 py-1.5 font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-40"
-                  >
-                    Approve
-                  </button>
-                  <button
-                    onClick={() => void reply(p.id, "always")}
-                    disabled={busyPerm === p.id}
-                    className="flex-1 rounded-lg border border-emerald-500/40 py-1.5 font-medium text-emerald-300 transition hover:bg-emerald-500/10 disabled:opacity-40"
-                  >
-                    Always allow
-                  </button>
-                  <button
-                    onClick={() => setRejecting(p.id)}
-                    disabled={busyPerm === p.id}
-                    className="flex-1 rounded-lg border border-red-500/40 py-1.5 font-medium text-red-300 transition hover:bg-red-500/10 disabled:opacity-40"
-                  >
-                    Reject
-                  </button>
-                </div>
-              )}
-            </div>
-          ))}
+                )}
+              </div>
+            )
+          })}
         </div>
       )}
 

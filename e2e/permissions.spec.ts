@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test"
 import { control, mockState } from "./mock-kilo-process"
-import { createMockSession, login, resetMock } from "./helpers"
+import { createMockSession, login, openSession, resetMock } from "./helpers"
 
 test.beforeEach(async ({ page }) => {
   await resetMock()
@@ -58,6 +58,28 @@ test.describe("E2E-6 permission inbox", () => {
     await expect
       .poll(async () => (await mockState()).replies.at(-1))
       .toMatchObject({ requestID: request3.id, reply: "reject", message: "use a safer command" })
+  })
+
+  test("session approval card shows the agent description instead of repeating the command", async ({ page }) => {
+    const sessionID = await createMockSession()
+    await openSession(page, sessionID)
+    await control("/__control/permission", {
+      sessionID,
+      permission: "bash",
+      patterns: ["rm -rf /tmp/**"],
+      metadata: { command: "rm -rf /tmp/kilo-e2e/scratch", description: "Remove the e2e scratch directory" },
+    })
+
+    await expect(page.getByText("Remove the e2e scratch directory")).toBeVisible()
+    // The command is already visible in the transcript tool card and the
+    // pattern chips — the approval box must not repeat it (VS Code parity).
+    await expect(page.getByText("rm -rf /tmp/kilo-e2e/scratch")).toHaveCount(0)
+
+    // The card stays actionable.
+    await page.getByRole("button", { name: "Approve", exact: true }).click()
+    await expect
+      .poll(async () => (await mockState()).replies.at(-1))
+      .toMatchObject({ reply: "once" })
   })
 
   test("drawer open refetches pending permissions when the permission.asked event was lost", async ({ page }) => {

@@ -404,7 +404,7 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
         sessionID,
         permission: "bash",
         patterns: ["*"],
-        metadata: { command: "rm -rf /tmp/kilo-e2e/scratch" },
+        metadata: { command: "rm -rf /tmp/kilo-e2e/scratch", description: "Remove the e2e scratch directory" },
         always: ["*"],
         tool: { messageID: assistant.info.id, callID: "mock-call" },
       }
