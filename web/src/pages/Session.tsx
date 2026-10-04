@@ -1,5 +1,6 @@
 import { KeyboardEvent, useEffect, useRef, useState } from "react"
 import { Link, useParams } from "react-router-dom"
+import JevAssessment from "../components/JevAssessment"
 import MessageList, { hasQuestionPart } from "../components/MessageList"
 import ModeSelect from "../components/ModeSelect"
 import ModelSelect from "../components/ModelSelect"
@@ -126,6 +127,8 @@ function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
             <p className="truncate text-xs text-zinc-500">
               {session.agent && <span className="text-sky-400/80">{session.agent} · </span>}
               {session.model ? `${session.model.providerID}/${session.model.id}` : ""}
+              {session.directory && (session.agent || session.model) && " · "}
+              {session.directory}
             </p>
           )}
         </div>
@@ -201,6 +204,7 @@ function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
                     {body}
                   </pre>
                 )}
+                {command !== null && <JevAssessment requestID={p.id} />}
                 {rejecting === p.id ? (
                   <div className="mt-3">
                     <textarea

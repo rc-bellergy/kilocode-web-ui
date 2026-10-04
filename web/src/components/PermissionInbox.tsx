@@ -15,13 +15,6 @@ export default function PermissionInbox() {
   const setInboxOpen = useStore((s) => s.setPermissionInboxOpen)
   const refreshPermissions = useStore((s) => s.refreshPermissions)
   const refreshQuestions = useStore((s) => s.refreshQuestions)
-  const jevAutoApprove = useStore((s) => s.jevAutoApprove)
-  const jevAutoLevel = useStore((s) => s.jevAutoLevel)
-  const jevAvailable = useStore((s) => s.jevAvailable)
-  const jevUnavailableReason = useStore((s) => s.jevUnavailableReason)
-  const jevVerdicts = useStore((s) => s.jevVerdicts)
-  const setJevAutoApprove = useStore((s) => s.setJevAutoApprove)
-  const setJevAutoLevel = useStore((s) => s.setJevAutoLevel)
   const [open, setOpen] = useState(inboxOpen)
   const [rejecting, setRejecting] = useState<string | null>(null)
   const [feedback, setFeedback] = useState("")
@@ -77,7 +70,8 @@ export default function PermissionInbox() {
     <>
       <button
         onClick={() => setOpen(!open)}
-        title="Permission requests"
+        title="Approvals & questions"
+        aria-label="Approvals & questions"
         className="relative rounded-lg border border-zinc-700 bg-zinc-900 p-2 text-zinc-300 transition hover:border-zinc-500"
       >
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -88,48 +82,6 @@ export default function PermissionInbox() {
             {pendingTotal}
           </span>
         )}
-      </button>
-
-      <button
-        onClick={() => setJevAutoApprove(!jevAutoApprove)}
-        disabled={jevAvailable === false}
-        title={
-          jevAvailable === false
-            ? (jevUnavailableReason ?? "Jev unavailable")
-            : jevAutoApprove
-              ? "Jev auto-approve on — click to disable"
-              : "Jev auto-approve: classify commands and auto-approve low-risk ones"
-        }
-        aria-pressed={jevAutoApprove}
-        aria-label="Jev auto-approve"
-        className={`rounded-lg border p-2 transition hover:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-40 ${
-          jevAutoApprove ? "border-sky-500/50 text-sky-300" : "border-zinc-700 text-zinc-400"
-        }`}
-      >
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10" />
-          <path d="m9 12 2 2 4-4" />
-        </svg>
-      </button>
-
-      {jevAutoApprove && (
-        <select
-          value={jevAutoLevel}
-          onChange={(e) => setJevAutoLevel(e.target.value as "low+medium" | "low")}
-          title="Auto-approve level"
-          aria-label="Auto-approve level"
-          className="rounded-lg border border-zinc-700 bg-zinc-900 px-1.5 py-1.5 text-xs text-zinc-300 outline-none transition hover:border-zinc-500"
-        >
-          <option value="low+medium">Low + Medium</option>
-          <option value="low">Low only</option>
-        </select>
-      )}
-
-      <button
-        onClick={() => void useStore.getState().logout()}
-        className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-xs text-zinc-400 transition hover:border-zinc-500 hover:text-zinc-200"
-      >
-        Sign out
       </button>
 
       {open &&

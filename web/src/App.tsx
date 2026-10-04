@@ -1,72 +1,14 @@
 import { useEffect, useState } from "react"
-import { Link, Navigate, Route, Routes, useLocation } from "react-router-dom"
+import { Navigate, Route, Routes, useLocation } from "react-router-dom"
+import JevAutoApprove from "./components/JevAutoApprove"
 import PermissionInbox from "./components/PermissionInbox"
+import SettingsMenu from "./components/SettingsMenu"
 import Dashboard from "./pages/Dashboard"
 import Login from "./pages/Login"
 import Models from "./pages/Models"
 import Session from "./pages/Session"
-import {
-  ensurePermission,
-  loadNotifyPrefs,
-  notificationPermission,
-  primeAudio,
-  saveNotifyPrefs,
-  updateTitleBadge,
-  type NotifyPrefs,
-} from "./lib/notify"
+import { updateTitleBadge } from "./lib/notify"
 import { useStore } from "./store"
-
-function BellToggle() {
-  const showToast = useStore((s) => s.showToast)
-  const [prefs, setPrefs] = useState<NotifyPrefs>(() => loadNotifyPrefs())
-
-  function persist(next: NotifyPrefs) {
-    setPrefs(next)
-    saveNotifyPrefs(next)
-  }
-
-  async function toggle() {
-    if (!prefs.enabled) {
-      persist({ ...prefs, enabled: true })
-      primeAudio()
-      const result = await ensurePermission()
-      if (result === "denied") {
-        showToast("Notifications blocked — allow them in the browser site settings, then re-enable")
-      } else if (result === "unsupported") {
-        showToast("This browser does not support notifications; title badge only")
-      }
-      return
-    }
-    persist({ ...prefs, enabled: false })
-  }
-
-  const perm = notificationPermission()
-  const on = prefs.enabled && perm === "granted"
-
-  return (
-    <>
-      <button
-        onClick={() => void toggle()}
-        title={
-          on
-            ? "Notifications on — click to disable"
-            : "Enable notifications (agent questions / completion)"
-        }
-        className={`relative rounded-lg border p-2 transition hover:border-zinc-500 ${
-          on ? "border-sky-500/50 text-sky-300" : "border-zinc-700 text-zinc-400"
-        }`}
-      >
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-          <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
-          <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
-        </svg>
-        {!on && prefs.enabled && (
-          <span className="absolute -right-0.5 -top-0.5 size-2 rounded-full bg-amber-400" />
-        )}
-      </button>
-    </>
-  )
-}
 
 export default function App() {
   const location = useLocation()
@@ -138,30 +80,16 @@ export default function App() {
     <div className="flex h-full flex-col">
       <header
         data-sse-state={sseConnected ? "connected" : "disconnected"}
-        className="flex items-center gap-3 border-b border-zinc-800 bg-zinc-900/80 px-4 py-2.5 backdrop-blur"
+        className="flex items-center justify-end gap-2 border-b border-zinc-800 bg-zinc-900/80 px-4 py-2.5 backdrop-blur"
       >
-        <a href="/" className="flex items-center gap-2 font-semibold tracking-tight">
-          <span className="grid size-6 place-items-center rounded bg-gradient-to-br from-sky-400 to-indigo-500 text-[11px] font-bold text-zinc-950">
-            K
+        {!sseConnected && directory !== null && (
+          <span className="rounded bg-amber-500/15 px-2 py-1 text-xs text-amber-400">
+            events disconnected
           </span>
-          <span className="hidden sm:inline">Kilo Code Web UI</span>
-        </a>
-        <div className="ml-auto flex items-center gap-2">
-          {!sseConnected && directory !== null && (
-            <span className="rounded bg-amber-500/15 px-2 py-1 text-xs text-amber-400">
-              events disconnected
-            </span>
-          )}
-          <Link
-            to="/models"
-            title="Favourites"
-            className="rounded-lg border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 transition hover:border-zinc-500 hover:text-zinc-100"
-          >
-            Models
-          </Link>
-          <BellToggle />
-          <PermissionInbox />
-        </div>
+        )}
+        <PermissionInbox />
+        <JevAutoApprove />
+        <SettingsMenu />
       </header>
 
       {banner && (
