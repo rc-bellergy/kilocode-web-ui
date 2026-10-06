@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test"
-import { createMockSession, login, openSession, PROJECT_A, PROJECT_B, resetFavourites, resetMock } from "./helpers"
+import { createMockSession, login, openSession, openSettingsMenu, PROJECT_A, PROJECT_B, resetFavourites, resetMock } from "./helpers"
 
 test.beforeEach(async ({ page }) => {
   await resetMock()
@@ -50,10 +50,12 @@ test.describe("E2E-9 /models favourites", () => {
     await expect(page.getByRole("region", { name: "Favourites" }).getByText("Alt One")).toBeVisible()
 
     // Switch to project-b (mock-alt is not offered there) and reopen /models
-    // via the SPA header link so the project scope survives the navigation.
+    // via the SPA settings-menu link so the project scope survives the
+    // navigation.
     await page.goto("/")
     await page.getByTitle("Active project").selectOption(PROJECT_B)
-    await page.getByRole("link", { name: "Models" }).click()
+    await openSettingsMenu(page)
+    await page.getByRole("menuitem", { name: "Models" }).click()
     await expect(page).toHaveURL(/\/models$/)
     const favourites = page.getByRole("region", { name: "Favourites" })
     await expect(favourites.getByText("Alt One")).toBeVisible()

@@ -47,7 +47,7 @@ test.describe("Jev auto-approve (JEV_MOCK)", () => {
     await login(page)
 
     const requestID = await askCommand(sessionID, "gh auth status")
-    const inboxButton = page.getByTitle("Permission requests")
+    const inboxButton = page.getByTitle("Approvals & questions")
 
     await expect
       .poll(async () => (await mockState()).replies.at(-1))
@@ -62,7 +62,7 @@ test.describe("Jev auto-approve (JEV_MOCK)", () => {
     await login(page)
 
     const requestID = await askCommand(sessionID, "sudo systemctl restart foo")
-    const inboxButton = page.getByTitle("Permission requests")
+    const inboxButton = page.getByTitle("Approvals & questions")
     await expect(inboxButton.locator("span", { hasText: "1" })).toBeVisible()
 
     await inboxButton.click()
@@ -86,7 +86,7 @@ test.describe("Jev auto-approve (JEV_MOCK)", () => {
     await login(page)
 
     const requestID = await askCommand(sessionID, "gh auth switch -u x && gh auth status")
-    const inboxButton = page.getByTitle("Permission requests")
+    const inboxButton = page.getByTitle("Approvals & questions")
     await expect(inboxButton.locator("span", { hasText: "1" })).toBeVisible()
 
     await inboxButton.click()
@@ -108,10 +108,10 @@ test.describe("Jev auto-approve (JEV_MOCK)", () => {
     await login(page)
 
     await askCommand(sessionID, "gh auth status")
-    const inboxButton = page.getByTitle("Permission requests")
+    const inboxButton = page.getByTitle("Approvals & questions")
     await expect(inboxButton.locator("span", { hasText: "1" })).toBeVisible()
 
-    await expect(page.getByLabel("Jev auto-approve")).toHaveAttribute("aria-pressed", "false")
+    await expect(page.getByLabel("Auto-approve level")).toHaveValue("off")
     await inboxButton.click()
     const panel = page.locator("aside")
     await expect(panel.getByText("gh auth status")).toBeVisible()
@@ -126,7 +126,7 @@ test.describe("Jev auto-approve (JEV_MOCK)", () => {
     const sessionID = await createMockSession()
     await login(page)
 
-    const inboxButton = page.getByTitle("Permission requests")
+    const inboxButton = page.getByTitle("Approvals & questions")
     await inboxButton.click()
     const panel = page.locator("aside")
 
@@ -146,14 +146,14 @@ test.describe("Jev auto-approve (JEV_MOCK)", () => {
   })
 })
 
-test.describe("Jev local-model analysis (JEV_ANALYZE_MOCK)", () => {
+test.describe("Jev model analysis (JEV_ANALYZE_MOCK)", () => {
   test("blocklisted command shows the analysis block with a 高 chip", async ({ page }) => {
     await seedJev(page)
     const sessionID = await createMockSession()
     await login(page)
 
     await askCommand(sessionID, "sudo systemctl restart foo")
-    const inboxButton = page.getByTitle("Permission requests")
+    const inboxButton = page.getByTitle("Approvals & questions")
     await expect(inboxButton.locator("span", { hasText: "1" })).toBeVisible()
 
     await inboxButton.click()
@@ -170,7 +170,7 @@ test.describe("Jev local-model analysis (JEV_ANALYZE_MOCK)", () => {
     await login(page)
 
     await askCommand(sessionID, "gh auth switch -u x")
-    const inboxButton = page.getByTitle("Permission requests")
+    const inboxButton = page.getByTitle("Approvals & questions")
     await expect(inboxButton.locator("span", { hasText: "1" })).toBeVisible()
 
     await inboxButton.click()
@@ -186,14 +186,14 @@ test.describe("Jev local-model analysis (JEV_ANALYZE_MOCK)", () => {
     await login(page)
 
     await askCommand(sessionID, "gh auth switch -u x")
-    const inboxButton = page.getByTitle("Permission requests")
+    const inboxButton = page.getByTitle("Approvals & questions")
     await expect(inboxButton.locator("span", { hasText: "1" })).toBeVisible()
 
     await inboxButton.click()
     const panel = page.locator("aside")
     await expect(panel.getByText("gh auth switch -u x")).toBeVisible()
     await expect(panel.getByText(/Jev/)).toHaveCount(0)
-    await expect(panel.getByText("Analyzing with local model…")).toHaveCount(0)
+    await expect(panel.getByText("Analyzing with model…")).toHaveCount(0)
     await expect(panel.getByText(/Mock analysis/)).toHaveCount(0)
 
     // Give any stray classify/analyze call time to hit the audit log.
@@ -220,7 +220,7 @@ test.describe("Jev local-model analysis (JEV_ANALYZE_MOCK)", () => {
     const sessionID = await createMockSession()
     await login(page)
 
-    const inboxButton = page.getByTitle("Permission requests")
+    const inboxButton = page.getByTitle("Approvals & questions")
     await inboxButton.click()
     const panel = page.locator("aside")
     const pageErrors: string[] = []
@@ -230,7 +230,7 @@ test.describe("Jev local-model analysis (JEV_ANALYZE_MOCK)", () => {
     // the verdict medium so the card stays pending in Low-only mode.
     const requestID = await askCommand(sessionID, "echo slow-analyze && gh auth switch -u x")
     await expect(panel.getByText("Jev: medium risk — needs your approval")).toBeVisible({ timeout: 10_000 })
-    await expect(panel.getByText("Analyzing with local model…")).toBeVisible()
+    await expect(panel.getByText("Analyzing with model…")).toBeVisible()
 
     await panel.getByRole("button", { name: "Approve" }).click()
     await expect(inboxButton.locator("span")).toHaveCount(0)

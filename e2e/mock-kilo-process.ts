@@ -111,9 +111,10 @@ export function mockState(): Promise<{
 
 export async function startBackend(): Promise<void> {
   fs.mkdirSync(PID_DIR, { recursive: true })
-  // kilo-web's own state (favourites) lives outside the repo in tests.
+  // kilo-web's own state (favourites, settings) lives outside the repo in tests.
   const dataDir = path.join(PID_DIR, "data")
   fs.rmSync(path.join(dataDir, "favourites.json"), { force: true })
+  fs.rmSync(path.join(dataDir, "settings.json"), { force: true })
   const child = spawn(
     process.execPath,
     ["--import", "tsx", path.join(ROOT, "server/src/index.ts")],
@@ -135,7 +136,7 @@ export async function startBackend(): Promise<void> {
         KILO_SERVER_PASSWORD: "",
         // Deterministic Jev scores for the auto-approve specs; the feature is
         // default-off so all other suites are unaffected. JEV_ANALYZE_MOCK
-        // gives the local-model second opinion the same determinism.
+        // gives the model second opinion the same determinism.
         JEV_MOCK: "1",
         JEV_ANALYZE_MOCK: "1",
         REQUESTY_JEV_KEY: "",

@@ -95,9 +95,9 @@ The backend loads the repo root `.env` on start; **real environment variables al
 | `JEV_TIMEOUT_MS` | `20000` | Per-command classification timeout (504 past it) |
 | `JEV_BLOCKLIST_EXTRA` | – | Comma-separated extra regexes appended to the blocklist |
 | `JEV_T_*` | see below | mapRisk thresholds (`HIGH_DESTROYS` 0.6, `HIGH_LEAKS` 0.35, `LOW_READS` 0.5, `LOW_DESTROYS`/`LOW_LEAKS`/`LOW_GLOBAL` 0.35) |
-| `JEV_ANALYZE_URL` | `http://host.docker.internal:11434` | Local Ollama base URL for the model second opinion (host-side dev: `http://127.0.0.1:11434`) |
-| `JEV_ANALYZE_MODEL` | `qwen3.8:27b-mlx` | Ollama model tag for the second opinion |
-| `JEV_ANALYZE_TIMEOUT_MS` | `120000` | Second-opinion timeout (504 past it; local 27B models are slow) |
+| `JEV_ANALYZE_URL` | `http://host.docker.internal:11434` | Fallback base URL for the model second opinion when the settings-menu gateway is empty (host-side dev: `http://127.0.0.1:11434`) |
+| `JEV_ANALYZE_MODEL` | `qwen3.8:27b-mlx` | Fallback model tag for the second opinion when the settings-menu model is empty |
+| `JEV_ANALYZE_TIMEOUT_MS` | `120000` | Second-opinion timeout (504 past it; large models are slow) |
 | `JEV_ANALYZE_CONCURRENCY` | `1` | Max simultaneous Ollama analyze calls |
 
 ## Development
@@ -166,13 +166,14 @@ flowchart TD
 
 ### Model second opinion (experimental)
 
-When Jev auto-approve is on but a command is **not** auto-approved (blocklist hit, high risk, or medium in **Low only** mode — i.e. everything left in the permission inbox), kilo-web additionally asks a **local Ollama model** for a second opinion shown on the approval card: a short Traditional-Chinese explanation of what the command does plus a 高/中/低 chip and the model tag. This is reference information for the human decision only.
+When Jev auto-approve is on but a command is **not** auto-approved (blocklist hit, high risk, or medium in **Low only** mode — i.e. everything left in the permission inbox), kilo-web additionally asks a **model** for a second opinion shown on the approval card: a short Traditional-Chinese explanation of what the command does plus a 高/中/低 chip and the model tag. This is reference information for the human decision only.
 
-- **Trigger**: Jev verdict exists and is not auto-approvable at the current level; the Jev verdict `"unavailable"` and auto-approve-off never trigger it.
-- **Call**: `POST {JEV_ANALYZE_URL}/v1/chat/completions` (OpenAI-compatible; default `http://host.docker.internal:11434`, set `http://127.0.0.1:11434` for host-side dev) with model `JEV_ANALYZE_MODEL` (default `qwen3.8:27b-mlx`), a fixed Chinese system prompt and the same redacted command text as classification. No API key, no `response_format` (Ollama's compatibility layer does not guarantee it) — the JSON reply is parsed robustly instead. Requests run serially (`JEV_ANALYZE_CONCURRENCY`, default 1) and time out after `JEV_ANALYZE_TIMEOUT_MS` (default 120s).
-- **Failure is cosmetic**: if Ollama is down, the model tag is wrong or the reply is unparsable, the card shows a grey "Model analysis unavailable" (or an explanation without a chip); the approval flow is never affected and there is deliberately no circuit-breaker.
-- **Audit**: every analysis appends to `data/jev-audit.jsonl` with `kind:"analyze"` (classification entries are `kind:"classify"`).
-- **Known limitation**: a local model can also be misled by adversarial command text — treat the analysis as a hint, not a safety boundary; the boundary remains the blocklist + Jev, and the decision always stays with the user.
+- **Settings menu**: the gear button in the header has a **Command analysis** section — a global on/off switch for the whole feature (Jev classification / auto-approve are unaffected) plus the analysis config: **API gateway** (any OpenAI-compatible base URL — bare hosts get `/v1/chat/completions` appended, bases already ending in a version segment like `/v1` or `/v4` get `chat/completions` directly, so requesty / z.ai style URLs work), **Model** and **API key** (optional; for gateways that need one, sent as `Authorization: Bearer …`). Everything is stored server-side in `data/settings.json` (docker volume, shared across browsers/devices) with resolution order **settings → `JEV_ANALYZE_URL`/`JEV_ANALYZE_MODEL` env → code default**. The API key is write-only: it is stored plaintext in `settings.json` (best-effort `chmod 600`) but never returned by the API — the UI only shows `Saved ••••` + the last 4 characters, and only an explicit **Clear** removes it. While the feature is switched off, `POST /api/jev/analyze` answers 503.
+- **Trigger**: Jev verdict exists and is not auto-approvable at the current level; the Jev verdict `"unavailable"` and auto-approve-off never trigger it. Re-enabling the feature analyses still-held commands.
+- **Call**: `POST {gateway}/v1/chat/completions` (OpenAI-compatible; default gateway `http://host.docker.internal:11434`, set `http://127.0.0.1:11434` for host-side dev) with the configured model (default `qwen3.8:27b-mlx`), a fixed Chinese system prompt and the same redacted command text as classification. No `response_format` (Ollama's compatibility layer does not guarantee it) — the JSON reply is parsed robustly instead. Requests run serially (`JEV_ANALYZE_CONCURRENCY`, default 1) and time out after `JEV_ANALYZE_TIMEOUT_MS` (default 120s).
+- **Failure is cosmetic**: if the gateway is down, the model tag is wrong or the reply is unparsable, the card shows a grey "Model analysis unavailable" (or an explanation without a chip); the approval flow is never affected and there is deliberately no circuit-breaker.
+- **Audit**: every analysis appends to `data/jev-audit.jsonl` with `kind:"analyze"` (classification entries are `kind:"classify"`); the key never appears in logs or audit entries.
+- **Known limitation**: a model can also be misled by adversarial command text — treat the analysis as a hint, not a safety boundary; the boundary remains the blocklist + Jev, and the decision always stays with the user.
 
 **Accuracy evaluation** (manual, real key + network — never in CI/e2e):
 

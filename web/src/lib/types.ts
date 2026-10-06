@@ -202,11 +202,32 @@ export interface JevStatus {
   mock: boolean
 }
 
-/** Local-model second opinion (server/src/jev.ts analyze contract). */
+/** Model second opinion (server/src/jev.ts analyze contract). */
 export interface JevAnalysis {
   explanation: string
   risk: "high" | "medium" | "low" | null
   model?: string
+}
+
+/**
+ * Server-side analysis settings (GET /api/settings view). The API key is
+ * never returned — only apiKeySet + apiKeyHint (last 4 chars).
+ */
+export interface JevAnalysisSettings {
+  enabled: boolean
+  gateway: string
+  model: string
+  apiKeySet: boolean
+  apiKeyHint: string
+}
+
+/** Partial PUT body for /api/settings; empty apiKey keeps the stored key. */
+export interface JevAnalysisSettingsPatch {
+  enabled?: boolean
+  gateway?: string
+  model?: string
+  apiKey?: string
+  clearApiKey?: boolean
 }
 
 export interface KiloEvent {

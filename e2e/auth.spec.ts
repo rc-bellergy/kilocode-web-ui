@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test"
-import { PASSWORD, resetMock } from "./helpers"
+import { PASSWORD, openSettingsMenu, resetMock } from "./helpers"
 
 test.beforeEach(async () => {
   await resetMock()
@@ -33,7 +33,8 @@ test.describe("E2E-1 password login", () => {
     await page.fill("#password", PASSWORD)
     await page.getByRole("button", { name: /sign in/i }).click()
     await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
-    await page.getByRole("button", { name: "Sign out" }).click()
+    await openSettingsMenu(page)
+    await page.getByRole("menuitem", { name: "Sign out" }).click()
     await expect(page).toHaveURL(/\/login$/)
     // After logout the cookie is gone: navigating back must bounce to /login.
     await page.goto("/")

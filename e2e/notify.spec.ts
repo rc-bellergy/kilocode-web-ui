@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test"
 import { control } from "./mock-kilo-process"
-import { createMockSession, login, resetMock } from "./helpers"
+import { createMockSession, login, openSettingsMenu, resetMock } from "./helpers"
 
 /**
  * Headless Chromium cannot exercise real OS notifications (CDP permission
@@ -10,6 +10,13 @@ import { createMockSession, login, resetMock } from "./helpers"
  * delivery is covered by the Phase 4 manual checklist.
  */
 type Recorded = { title: string; body?: string; tag?: string }
+
+/** Enable notifications through the settings menu (user gesture required). */
+async function enableNotifications(page: Page): Promise<void> {
+  await openSettingsMenu(page)
+  await page.getByRole("menuitem", { name: /^Notifications/ }).click()
+  await page.keyboard.press("Escape")
+}
 
 async function installNotificationStub(page: Page, permission: "granted" | "denied" | "default"): Promise<void> {
   await page.addInitScript((perm) => {
@@ -50,12 +57,12 @@ test.describe("E2E-10 browser notifications", () => {
     await installNotificationStub(page, "granted")
   })
 
-  test("bell toggle persists and permission.asked notifies in a background tab", async ({ page }) => {
+  test("notifications toggle persists and permission.asked notifies in a background tab", async ({ page }) => {
     await login(page)
     await stubHidden(page, true)
 
-    // Enable via the bell button (user gesture; stub permission is granted).
-    await page.getByTitle(/Enable notifications/).click()
+    // Enable via the settings menu (user gesture; stub permission is granted).
+    await enableNotifications(page)
 
     const stored = await page.evaluate(() => localStorage.getItem("kilo-web.notify"))
     expect(JSON.parse(stored!)).toEqual({ enabled: true })
@@ -80,7 +87,7 @@ test.describe("E2E-10 browser notifications", () => {
 
     // Badge: 1 pending permission shows in the title until the inbox is cleared.
     await expect.poll(() => page.title(), { timeout: 10_000 }).toMatch(/^\(1\)/)
-    await page.getByTitle("Permission requests").click()
+    await page.getByTitle("Approvals & questions").click()
     await page.locator("aside").getByRole("button", { name: "Approve" }).click()
     await expect
       .poll(() => page.title(), { timeout: 10_000 })
@@ -89,7 +96,7 @@ test.describe("E2E-10 browser notifications", () => {
 
   test("busy→idle completion notifies once per cycle; viewing the session clears the badge", async ({ page }) => {
     await login(page)
-    await page.getByTitle(/Enable notifications/).click()
+    await enableNotifications(page)
     await stubHidden(page, true)
 
     const sessionID = await createMockSession()
@@ -128,7 +135,7 @@ test.describe("E2E-10 browser notifications", () => {
 
   test("foreground tab: no system notification, toast + badge only", async ({ page }) => {
     await login(page)
-    await page.getByTitle(/Enable notifications/).click()
+    await enableNotifications(page)
     await stubHidden(page, false) // visible
 
     const sessionID = await createMockSession()
@@ -148,7 +155,7 @@ test.describe("E2E-10b denied permission fallback", () => {
     await installNotificationStub(page, "denied")
     await login(page)
 
-    await page.getByTitle(/Enable notifications/).click()
+    await enableNotifications(page)
     await expect(page.getByText(/Notifications blocked/i)).toBeVisible({ timeout: 10_000 })
 
     const sessionID = await createMockSession()

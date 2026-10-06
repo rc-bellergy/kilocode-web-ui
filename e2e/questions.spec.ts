@@ -130,7 +130,7 @@ test.describe("E2E-8 agent questions (question.v2)", () => {
 
     await control("/__control/question", { sessionID: other })
 
-    const inboxButton = page.getByTitle("Permission requests")
+    const inboxButton = page.getByTitle("Approvals & questions")
     await expect(inboxButton.locator("span", { hasText: "1" })).toBeVisible({ timeout: 10_000 })
 
     await inboxButton.click()

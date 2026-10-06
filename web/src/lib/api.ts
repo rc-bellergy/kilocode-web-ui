@@ -66,6 +66,7 @@ export const api = {
     providers: (d: string | null) => json<import("./types").ProviderList>(`/api/kilo/provider${dir(d)}`),
     favourites: () => json<{ favourites: import("./types").Favourite[] }>("/api/favourites"),
     jevStatus: () => json<import("./types").JevStatus>("/api/jev/status"),
+    jevSettings: () => json<{ jevAnalysis: import("./types").JevAnalysisSettings }>("/api/settings"),
   },
   post: {
     login: (password: string) =>
@@ -127,6 +128,12 @@ export const api = {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ favourites: list }),
+      }),
+    jevSettings: (patch: import("./types").JevAnalysisSettingsPatch) =>
+      json<{ jevAnalysis: import("./types").JevAnalysisSettings }>("/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jevAnalysis: patch }),
       }),
   },
   del: {

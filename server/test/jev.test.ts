@@ -494,7 +494,7 @@ describe("POST /api/jev/analyze", () => {
     const cookie = await loginCookie()
     const res = await analyze(cookie, { requestID: "per_an9", command: "ls" })
     expect(res.status).toBe(502)
-    expect(await res.text()).toContain("ollama HTTP 500")
+    expect(await res.text()).toContain("analyze gateway HTTP 500")
   })
 
   it("504 when the analysis exceeds JEV_ANALYZE_TIMEOUT_MS", async () => {

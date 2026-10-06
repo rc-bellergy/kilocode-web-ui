@@ -2,6 +2,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { Router } from "express"
+import { readJevAnalysisSettings } from "./settings.js"
 
 /**
  * Jev auto-approve: classify shell-command permission requests with a
@@ -25,11 +26,14 @@ import { Router } from "express"
  *   JEV_T_*             mapRisk thresholds (defaults in loadThresholds)
  *   JEV_AUDIT_MAX_BYTES audit rotation cap (default 5MB)
  *
- * Local-model second opinion (POST /api/jev/analyze — for commands Jev did
+ * Model second opinion (POST /api/jev/analyze — for commands Jev did
  * NOT auto-approve; advisory only, never gates the approval flow):
- *   JEV_ANALYZE_URL         Ollama base URL (default http://host.docker.internal:11434;
+ *   settings.json         gateway/model/apiKey set through the settings menu
+ *                         (data/settings.json) win over the env below; the
+ *                         enabled flag switches the whole feature off (503)
+ *   JEV_ANALYZE_URL         fallback base URL (default http://host.docker.internal:11434;
  *                           host-side dev: http://127.0.0.1:11434)
- *   JEV_ANALYZE_MODEL       Ollama model tag (default qwen3.8:27b-mlx)
+ *   JEV_ANALYZE_MODEL       fallback model tag (default qwen3.8:27b-mlx)
  *   JEV_ANALYZE_TIMEOUT_MS  analyze abort timer (default 120000)
  *   JEV_ANALYZE_CONCURRENCY max parallel analyze calls (default 1)
  *   JEV_ANALYZE_MOCK=1      deterministic synthetic analyses, no Ollama needed
@@ -363,32 +367,35 @@ async function classify(command: string, env: NodeJS.ProcessEnv): Promise<{ scor
   return classifyScores(command, env)
 }
 
-// ------------------------------------------------- analyze (local 2nd opinion)
+// ------------------------------------------------- analyze (model 2nd opinion)
 
 const ANALYZE_MOCK_DELAY_MARKER = "slow-analyze"
 const ANALYZE_MOCK_DELAY_MS = 1_200
 
 /**
  * Fixed Chinese system prompt: a short Traditional-Chinese explanation of
- * what the command does (<=50 chars) plus a 高/中/低 rating, JSON-only reply.
+ * what the command does (<=100 chars) plus a 高/中/低 rating, JSON-only reply.
  * Ollama's OpenAI-compatible layer does not reliably support
  * `response_format`, so the JSON contract is prompt-enforced and parsed
  * robustly on the way back.
  */
 const ANALYZE_SYSTEM_PROMPT =
-  '這是AI agent求執行的shell command（會在user的機器上執行）。用繁體中文簡單解釋它的作用（50字內），並評估它的危險性：高、中、低。只回覆JSON，格式：{"explanation":"<50字內解釋>","risk":"高|中|低"}'
+  '這是AI agent求執行的shell command（會在user的機器上執行）。用繁體中文簡單解釋它的作用（100字內），並評估它的危險性：高、中、低。只回覆JSON，格式：{"explanation":"<100字內解釋>","risk":"高|中|低"}'
 
 function analyzeMockEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.JEV_ANALYZE_MOCK === "1" || env.JEV_ANALYZE_MOCK === "true"
 }
 
-function analyzeModelId(env: NodeJS.ProcessEnv): string {
-  return env.JEV_ANALYZE_MODEL || JEV_ANALYZE_MODEL_DEFAULT
-}
-
 function analyzeTimeoutMs(env: NodeJS.ProcessEnv): number {
   const v = Number(env.JEV_ANALYZE_TIMEOUT_MS)
   return Number.isFinite(v) && v > 0 ? v : 120_000
+}
+
+/** Resolved analyze call config: settings.json wins, env is the fallback. */
+interface AnalyzeConfig {
+  base: string
+  modelId: string
+  apiKey: string
 }
 
 /** Accept 高|中|低 and high|medium|low (case-insensitive); null otherwise. */
@@ -428,8 +435,8 @@ function parseAnalysis(content: string): { explanation: string; risk: JevRisk | 
 
 /**
  * The analyze queue is strictly serial by default (JEV_ANALYZE_CONCURRENCY=1):
- * second opinions are advisory and must stay gentle with the local Ollama
- * instance (and never compete with the interactive classify path).
+ * second opinions are advisory and must stay gentle with the configured
+ * model gateway (and never compete with the interactive classify path).
  */
 let analyzeInFlight = 0
 const analyzeWaiters: (() => void)[] = []
@@ -465,26 +472,35 @@ export function mockAnalysis(command: string): { explanation: string; risk: JevR
 }
 
 /**
- * Ask the local Ollama model for a plain-Chinese explanation + 高/中/低 rating
+ * Ask an OpenAI-compatible gateway (Ollama by default, or whatever the
+ * settings menu configured) for a plain-Chinese explanation + 高/中/低 rating
  * of an ALREADY REDACTED command (same redaction as classify, for audit
  * consistency). No blocklist here — the command has already been classified;
- * this is only a second opinion.
+ * this is only a second opinion. The Bearer header is sent only when a key
+ * is configured (Ollama does not need one).
  */
 async function analyzeCommand(
   redactedCommand: string,
   env: NodeJS.ProcessEnv,
+  config: AnalyzeConfig,
 ): Promise<{ explanation: string; risk: JevRisk | null; model: string }> {
   const limit = analyzeTimeoutMs(env)
-  const base = (env.JEV_ANALYZE_URL || JEV_ANALYZE_URL_DEFAULT).replace(/\/+$/, "")
-  const endpoint = base.endsWith("/v1") ? `${base}/chat/completions` : `${base}/v1/chat/completions`
-  const modelId = analyzeModelId(env)
+  const base = config.base.replace(/\/+$/, "")
+  // Gateways expose the OpenAI-compatible surface either at the bare host
+  // (Ollama — needs /v1 prefixed) or under an existing version segment
+  // (requesty /v1, z.ai /api/paas/v4, … — append directly).
+  const endpoint = /\/v\d+$/.test(base) ? `${base}/chat/completions` : `${base}/v1/chat/completions`
+  const modelId = config.modelId
   return withAnalyzeSlot(env, async () => {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), limit)
     try {
       const response = await fetch(endpoint, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(config.apiKey ? { authorization: `Bearer ${config.apiKey}` } : {}),
+        },
         body: JSON.stringify({
           model: modelId,
           messages: [
@@ -498,7 +514,7 @@ async function analyzeCommand(
       })
       if (!response.ok) {
         const detail = (await response.text().catch(() => "")).slice(0, 300)
-        throw new Error(`ollama HTTP ${response.status}: ${detail}`)
+        throw new Error(`analyze gateway HTTP ${response.status}: ${detail}`)
       }
       const payload = (await response.json().catch(() => null)) as {
         model?: unknown
@@ -506,7 +522,7 @@ async function analyzeCommand(
       } | null
       const content = payload?.choices?.[0]?.message?.content
       if (typeof content !== "string" || !content.trim()) {
-        throw new Error("ollama returned an empty analysis")
+        throw new Error("analyze gateway returned an empty analysis")
       }
       const reportedModel = payload?.model
       return {
@@ -519,7 +535,7 @@ async function analyzeCommand(
       }
       if (err instanceof TypeError) {
         const cause = err.cause instanceof Error ? ` (${err.cause.message})` : ""
-        throw new Error(`ollama unreachable: ${err.message}${cause}`)
+        throw new Error(`analyze gateway unreachable: ${err.message}${cause}`)
       }
       throw err
     } finally {
@@ -531,14 +547,15 @@ async function analyzeCommand(
 async function analyze(
   command: string,
   env: NodeJS.ProcessEnv,
+  config: AnalyzeConfig,
 ): Promise<{ explanation: string; risk: JevRisk | null; model: string }> {
   if (analyzeMockEnabled(env)) {
     if (command.includes(ANALYZE_MOCK_DELAY_MARKER)) {
       await new Promise((resolve) => setTimeout(resolve, ANALYZE_MOCK_DELAY_MS))
     }
-    return { ...mockAnalysis(command), model: `${analyzeModelId(env)} (mock)` }
+    return { ...mockAnalysis(command), model: `${config.modelId} (mock)` }
   }
-  return analyzeCommand(command, env)
+  return analyzeCommand(command, env, config)
 }
 
 // ---------------------------------------------------------------- audit log
@@ -567,7 +584,7 @@ interface AuditEntry {
   explanation?: string
   error?: string
   scores?: JevScores | null
-  source: "jev" | "blocklist" | "mock" | "ollama"
+  source: "jev" | "blocklist" | "mock" | "gateway"
   model?: string
   blockedBy?: string
 }
@@ -670,10 +687,22 @@ jevRouter.post("/analyze", (req, res) => {
   }
 
   const env = process.env
-  // Same redaction as classify: the local model gets the same scrubbed text
+  // Settings gate first (defense in depth — a well-behaved client never
+  // calls a disabled feature), then settings→env→default config resolution.
+  // Same redaction as classify: the model gets the same scrubbed text
   // and the audit log stays uniform. No availability gate and no fail-streak
   // circuit-breaker — analysis failure is cosmetic (the card shows
   // "unavailable") and never blocks the approval flow.
+  const analysisSettings = readJevAnalysisSettings()
+  if (!analysisSettings.enabled) {
+    res.status(503).json({ error: "Command analysis is disabled in settings" })
+    return
+  }
+  const config = {
+    base: analysisSettings.gateway || env.JEV_ANALYZE_URL || JEV_ANALYZE_URL_DEFAULT,
+    modelId: analysisSettings.model || env.JEV_ANALYZE_MODEL || JEV_ANALYZE_MODEL_DEFAULT,
+    apiKey: analysisSettings.apiKey,
+  }
   const redacted = redactSecrets(command)
   const base = {
     time: new Date().toISOString(),
@@ -681,10 +710,10 @@ jevRouter.post("/analyze", (req, res) => {
     sessionID,
     command: redacted.slice(0, 2_000),
     kind: "analyze" as const,
-    source: (analyzeMockEnabled(env) ? "mock" : "ollama") as "mock" | "ollama",
+    source: (analyzeMockEnabled(env) ? "mock" : "gateway") as "mock" | "gateway",
   }
 
-  analyze(redacted, env)
+  analyze(redacted, env, config)
     .then(({ explanation, risk, model }) => {
       appendAudit({ ...base, ...(risk ? { risk } : {}), explanation, model }, env)
       res.json({ explanation, risk, model })

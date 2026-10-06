@@ -10,7 +10,7 @@ test.beforeEach(async ({ page }) => {
 test.describe("E2E-6 permission inbox", () => {
   test("permission.asked badges the inbox; replies reach the mock with the right body", async ({ page }) => {
     const sessionID = await createMockSession()
-    const inboxButton = page.getByTitle("Permission requests")
+    const inboxButton = page.getByTitle("Approvals & questions")
 
     const request = (await control("/__control/permission", {
       sessionID,
@@ -92,7 +92,7 @@ test.describe("E2E-6 permission inbox", () => {
     const request = (await control("/__control/permission", { sessionID, permission: "bash" })) as { id: string }
 
     // No badge: the event was dropped and nothing else refreshes permissions.
-    const inboxButton = page.getByTitle("Permission requests")
+    const inboxButton = page.getByTitle("Approvals & questions")
     await expect(inboxButton.locator("span")).toHaveCount(0)
 
     // Opening the drawer refetches from the server — the lost card appears
@@ -109,7 +109,7 @@ test.describe("E2E-6 permission inbox", () => {
   test("drawer overlays the full viewport and closes via the close button", async ({ page }) => {
     const sessionID = await createMockSession()
     await control("/__control/permission", { sessionID, permission: "bash" })
-    const inboxButton = page.getByTitle("Permission requests")
+    const inboxButton = page.getByTitle("Approvals & questions")
     await expect(inboxButton.locator("span", { hasText: "1" })).toBeVisible()
 
     await inboxButton.click()

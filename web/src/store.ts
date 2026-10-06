@@ -7,6 +7,8 @@ import type {
   Favourite,
   Health,
   JevAnalysis,
+  JevAnalysisSettings,
+  JevAnalysisSettingsPatch,
   JevVerdict,
   KiloEvent,
   Message,
@@ -67,8 +69,10 @@ interface AppState {
   jevAvailable: boolean | null
   jevUnavailableReason: string | null
   jevVerdicts: Record<string, JevVerdict | "unavailable">
-  // local-model second opinions for commands Jev did NOT auto-approve
+  // model second opinions for commands Jev did NOT auto-approve
   jevAnalyses: Record<string, JevAnalysis | "analyzing" | "unavailable">
+  // server-side analysis settings (null = not loaded → analysis stays off)
+  jevAnalysisSettings: JevAnalysisSettings | null
 
   // permission cards hidden from the inbox drawer (in-memory; the underlying
   // request stays pending and the card returns on page reload)
@@ -100,6 +104,9 @@ interface AppState {
   setJevAutoApprove: (on: boolean) => void
   setJevAutoLevel: (level: "low+medium" | "low") => void
   refreshJevStatus: () => Promise<void>
+  refreshJevAnalysisSettings: () => Promise<void>
+  setJevAnalysisEnabled: (on: boolean) => Promise<void>
+  saveJevAnalysisSettings: (patch: JevAnalysisSettingsPatch) => Promise<boolean>
   maybeClassifyPending: () => void
   dismissPermission: (id: string) => void
   logout: () => Promise<void>
@@ -307,6 +314,7 @@ export const useStore = create<AppState>((set, get) => ({
   jevUnavailableReason: null,
   jevVerdicts: {},
   jevAnalyses: {},
+  jevAnalysisSettings: null,
   dismissedPermissions: {},
 
   async init() {
@@ -320,6 +328,7 @@ export const useStore = create<AppState>((set, get) => ({
       get().refreshAgentsAndProviders(),
       get().refreshFavourites(),
       get().refreshJevStatus(),
+      get().refreshJevAnalysisSettings(),
     ])
     get().setDirectory(get().directory)
     set({ booted: true })
@@ -633,6 +642,44 @@ export const useStore = create<AppState>((set, get) => ({
     }
   },
 
+  async refreshJevAnalysisSettings() {
+    try {
+      const { jevAnalysis } = await api.get.jevSettings()
+      set({ jevAnalysisSettings: jevAnalysis })
+    } catch {
+      /* silent: stays null → analysis off until reload; classify unaffected */
+    }
+  },
+
+  async setJevAnalysisEnabled(on) {
+    const prev = get().jevAnalysisSettings
+    if (!prev || prev.enabled === on) return
+    set({ jevAnalysisSettings: { ...prev, enabled: on } })
+    try {
+      const { jevAnalysis } = await api.put.jevSettings({ enabled: on })
+      set({ jevAnalysisSettings: jevAnalysis })
+      // Re-enabling fills in held commands that never got a second opinion.
+      if (on) jevReevaluate(get)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return
+      set({ jevAnalysisSettings: prev })
+      get().showToast(`Could not save analysis settings: ${errText(err)}`)
+    }
+  },
+
+  async saveJevAnalysisSettings(patch) {
+    try {
+      const { jevAnalysis } = await api.put.jevSettings(patch)
+      set({ jevAnalysisSettings: jevAnalysis })
+      get().showToast("Analysis settings saved")
+      return true
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return false
+      get().showToast(`Could not save analysis settings: ${errText(err)}`)
+      return false
+    }
+  },
+
   maybeClassifyPending() {
     const { jevAutoApprove, jevAvailable, permissions, jevVerdicts } = get()
     if (!jevAutoApprove || jevAvailable === false) return
@@ -833,7 +880,7 @@ let sseErrorCount = 0
 const jevClassifying = new Set<string>()
 /** Consecutive classification failures; >= 3 circuit-breaks until reload. */
 let jevFailStreak = 0
-/** requestIDs with a local-model analysis in flight (dedupe across triggers). */
+/** requestIDs with a model analysis in flight (dedupe across triggers). */
 const jevAnalyzing = new Set<string>()
 
 function jevAutoApprovable(risk: "low" | "medium" | "high", level: "low+medium" | "low"): boolean {
@@ -878,7 +925,7 @@ async function classifyJevPermission(
       return
     }
     useStore.setState((s) => ({ jevVerdicts: { ...s.jevVerdicts, [requestID]: verdict } }))
-    // Not auto-approvable: fire the local-model second opinion (advisory
+    // Not auto-approvable: fire the model second opinion (advisory
     // only; never blocks or affects the reply path). If the permission is
     // answered while the analysis is in flight, pruneJevVerdicts cleans up.
     if (jevAutoApprove) void analyzeJevPermission(get, requestID, sessionID, command)
@@ -895,7 +942,7 @@ async function classifyJevPermission(
 }
 
 /**
- * Ask the local Ollama model (via the backend) for a plain-Chinese
+ * Ask the configured analysis model (via the backend) for a plain-Chinese
  * explanation + risk chip shown on the approval card. Cosmetic on failure —
  * the card shows "unavailable" and the approval flow is untouched; there is
  * deliberately no fail-streak circuit-breaker (unlike classification).
@@ -906,6 +953,8 @@ async function analyzeJevPermission(
   sessionID: string | undefined,
   command: string,
 ): Promise<void> {
+  // Server-side feature switch: settings not loaded (null) or off → no calls.
+  if (get().jevAnalysisSettings?.enabled !== true) return
   if (jevAnalyzing.has(requestID) || get().jevAnalyses[requestID] !== undefined) return
   jevAnalyzing.add(requestID)
   useStore.setState((s) => ({ jevAnalyses: { ...s.jevAnalyses, [requestID]: "analyzing" } }))

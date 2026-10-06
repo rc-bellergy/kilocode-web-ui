@@ -56,11 +56,11 @@ function jevAnalysisRiskChip(risk: "high" | "medium" | "low") {
   return <span className={`shrink-0 rounded px-1.5 py-0.5 text-xs font-semibold ${cls}`}>{label}</span>
 }
 
-/** Local-model second opinion under the Jev badge (undefined = not requested). */
+/** Model second opinion under the Jev badge (undefined = not requested). */
 function jevAnalysisNode(analysis: JevAnalysis | "analyzing" | "unavailable" | undefined) {
   if (analysis === undefined) return null
   if (analysis === "analyzing") {
-    return <div className="mt-1.5 text-xs text-zinc-500">Analyzing with local model…</div>
+    return <div className="mt-1.5 text-xs text-zinc-500">Analyzing with model…</div>
   }
   if (analysis === "unavailable") {
     return <div className="mt-1.5 text-xs text-zinc-500">Model analysis unavailable</div>
@@ -71,18 +71,13 @@ function jevAnalysisNode(analysis: JevAnalysis | "analyzing" | "unavailable" | u
         <p className="flex-1 text-xs leading-relaxed text-zinc-300">{analysis.explanation}</p>
         {analysis.risk && jevAnalysisRiskChip(analysis.risk)}
       </div>
-      {analysis.model && (
-        <div className="mt-1 text-[10px] text-zinc-500">
-          via {analysis.model}
-          {analysis.model.includes("(") ? "" : " (local)"}
-        </div>
-      )}
+      {analysis.model && <div className="mt-1 text-[10px] text-zinc-500">via {analysis.model}</div>}
     </div>
   )
 }
 
 /**
- * Jev verdict badge + local-model analysis block for a command permission
+ * Jev verdict badge + model analysis block for a command permission
  * card; renders null while auto-approve is off or the classifier is marked
  * unavailable with no verdict yet. Shared by the permission inbox drawer and
  * the inline approval cards in the session view.
@@ -93,12 +88,18 @@ export default function JevAssessment({ requestID }: { requestID: string }) {
   const available = useStore((s) => s.jevAvailable)
   const verdicts = useStore((s) => s.jevVerdicts)
   const analyses = useStore((s) => s.jevAnalyses)
+  const analysisSettings = useStore((s) => s.jevAnalysisSettings)
   if (!autoApprove) return null
   if (verdicts[requestID] === undefined && available === false) return null
+  // The analysis block follows the server-side switch immediately — including
+  // results that land after the user disabled it (they are still stored and
+  // pruned with the permission; only the UI hides). The Jev badge above is
+  // classification, which the switch deliberately does not touch.
+  const analysisEnabled = analysisSettings?.enabled === true
   return (
     <div>
       {jevBadgeNode(verdicts[requestID], autoApprove, level)}
-      {jevAnalysisNode(analyses[requestID])}
+      {analysisEnabled && jevAnalysisNode(analyses[requestID])}
     </div>
   )
 }
