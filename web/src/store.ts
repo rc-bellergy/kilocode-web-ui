@@ -883,7 +883,9 @@ let jevFailStreak = 0
 /** requestIDs with a model analysis in flight (dedupe across triggers). */
 const jevAnalyzing = new Set<string>()
 
-function jevAutoApprovable(risk: "low" | "medium" | "high", level: "low+medium" | "low"): boolean {
+function jevAutoApprovable(risk: JevVerdict["risk"], level: "low+medium" | "low"): boolean {
+  // Gateway script fallbacks carry a null risk — they never auto-approve.
+  if (risk === null) return false
   return risk === "low" || (level === "low+medium" && risk === "medium")
 }
 
@@ -898,10 +900,11 @@ function jevReevaluate(get: () => AppState): void {
     if (!verdict || verdict === "unavailable") continue
     const command = typeof p.metadata?.command === "string" ? p.metadata.command : ""
     if (jevAutoApprovable(verdict.risk, jevAutoLevel)) {
-      void autoReplyJev(get, p.id, verdict.risk, command)
-    } else if (command.trim()) {
+      void autoReplyJev(get, p.id, verdict.risk, command, verdict.source)
+    } else if (command.trim() && verdict.source !== "gateway") {
       // e.g. Low + Medium → Low only: the mediums that stayed behind never
-      // got a second opinion at classify time — fill them in now.
+      // got a second opinion at classify time — fill them in now. Gateway
+      // script verdicts already carry their classify-time explanation.
       void analyzeJevPermission(get, p.id, p.sessionID, command)
     }
   }
@@ -917,18 +920,31 @@ async function classifyJevPermission(
   try {
     const verdict = await api.post.jevClassify({ requestID, sessionID, command })
     jevFailStreak = 0
+    // Gateway script verdicts double as the analysis card content — seed it
+    // so no second /analyze call fires for this permission.
+    if (verdict.source === "gateway" && verdict.explanation) {
+      useStore.setState((s) => ({
+        jevAnalyses: {
+          ...s.jevAnalyses,
+          [requestID]: { explanation: verdict.explanation!, risk: verdict.risk, model: verdict.model },
+        },
+      }))
+    }
     const { jevAutoApprove, jevAutoLevel } = get()
     if (jevAutoApprove && jevAutoApprovable(verdict.risk, jevAutoLevel)) {
       // Store the verdict first so the badge renders even if the reply races.
       useStore.setState((s) => ({ jevVerdicts: { ...s.jevVerdicts, [requestID]: verdict } }))
-      await autoReplyJev(get, requestID, verdict.risk, command)
+      await autoReplyJev(get, requestID, verdict.risk, command, verdict.source)
       return
     }
     useStore.setState((s) => ({ jevVerdicts: { ...s.jevVerdicts, [requestID]: verdict } }))
     // Not auto-approvable: fire the model second opinion (advisory
     // only; never blocks or affects the reply path). If the permission is
     // answered while the analysis is in flight, pruneJevVerdicts cleans up.
-    if (jevAutoApprove) void analyzeJevPermission(get, requestID, sessionID, command)
+    // Gateway script cases already have their explanation seeded above.
+    if (jevAutoApprove && verdict.source !== "gateway") {
+      void analyzeJevPermission(get, requestID, sessionID, command)
+    }
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) return
     useStore.setState((s) => ({ jevVerdicts: { ...s.jevVerdicts, [requestID]: "unavailable" } }))
@@ -969,12 +985,19 @@ async function analyzeJevPermission(
   }
 }
 
-async function autoReplyJev(get: () => AppState, requestID: string, risk: JevVerdict["risk"], command: string): Promise<void> {
+async function autoReplyJev(
+  get: () => AppState,
+  requestID: string,
+  risk: JevVerdict["risk"],
+  command: string,
+  source: JevVerdict["source"],
+): Promise<void> {
   // Race guard: the user may have answered manually while classification
   // was in flight — only the first reply wins, so drop ours silently.
   if (!get().permissions.some((p) => p.id === requestID)) return
   await get().replyPermission(requestID, "once")
-  get().showToast(`Auto-approved by Jev (${risk} risk): ${command.split("\n")[0].slice(0, 120)}`)
+  const who = source === "gateway" ? "model" : "Jev"
+  get().showToast(`Auto-approved by ${who} (${risk} risk): ${command.split("\n")[0].slice(0, 120)}`)
 }
 
 /** Timestamp of the last SSE event that touched the open session. */

@@ -189,11 +189,14 @@ export interface JevScores {
 }
 
 export interface JevVerdict {
-  risk: "low" | "medium" | "high"
+  /** Null only for source:"gateway" script fallbacks — never auto-approves. */
+  risk: "low" | "medium" | "high" | null
   scores: JevScores | null
-  source: "jev" | "blocklist" | "mock"
+  source: "jev" | "blocklist" | "mock" | "gateway"
   model?: string
   blockedBy?: string
+  /** Gateway script verdicts carry their classify-time explanation. */
+  explanation?: string
 }
 
 export interface JevStatus {

@@ -36,6 +36,25 @@ function analyzeAuditCount(): number {
   }
 }
 
+/** Enriched gateway-classify audit entries. */
+function enrichedClassifyAuditLines(): Record<string, unknown>[] {
+  try {
+    return fs
+      .readFileSync(path.join(os.tmpdir(), "kilo-e2e", "data", "jev-audit.jsonl"), "utf8")
+      .split("\n")
+      .filter((line) => line.includes('"kind":"classify"') && line.includes('"source":"gateway"') && line.includes('"enriched":true'))
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+  } catch {
+    return []
+  }
+}
+
+/** Seed a completed write tool part in the mock transcript. */
+async function seedScript(sessionID: string, filePath: string, content: string): Promise<void> {
+  const res = await control("/__control/append-tool", { sessionID, tool: "write", input: { filePath, content } })
+  if (!res.ok) throw new Error("seedScript failed")
+}
+
 test.beforeEach(async () => {
   await resetMock()
 })
@@ -243,5 +262,122 @@ test.describe("Jev model analysis (JEV_ANALYZE_MOCK)", () => {
     const replies = (await mockState()).replies
     expect(replies).toHaveLength(1)
     expect(pageErrors).toEqual([])
+  })
+})
+
+test.describe("Jev script enrichment (gateway routing)", () => {
+  test("benign script run is auto-approved by the model with an enriched audit", async ({ page }) => {
+    await seedJev(page)
+    const sessionID = await createMockSession()
+    await login(page)
+    await seedScript(sessionID, "/tmp/kilo-e2e/analyze.py", "import json\nprint(json.dumps({'ok': 1}))\n")
+
+    const requestID = await askCommand(sessionID, "python3 /tmp/kilo-e2e/analyze.py")
+    await expect
+      .poll(async () => (await mockState()).replies.at(-1))
+      .toMatchObject({ requestID, reply: "once" })
+    await expect(page.getByText("Auto-approved by model (low risk)")).toBeVisible()
+    const enriched = enrichedClassifyAuditLines()
+    expect(enriched.length).toBeGreaterThanOrEqual(1)
+    expect(enriched.at(-1)).toMatchObject({
+      requestID,
+      source: "gateway",
+      enriched: true,
+      scriptPath: "/tmp/kilo-e2e/analyze.py",
+    })
+  })
+
+  test("sudo inside the script hits the blocklist and stays for the user", async ({ page }) => {
+    await seedJev(page)
+    const sessionID = await createMockSession()
+    await login(page)
+    await seedScript(sessionID, "/tmp/kilo-e2e/bad.py", 'import subprocess\nsubprocess.run(["sudo", "reboot"])\n')
+
+    const requestID = await askCommand(sessionID, "python3 /tmp/kilo-e2e/bad.py")
+    const inboxButton = page.getByTitle("Approvals & questions")
+    await expect(inboxButton.locator("span", { hasText: "1" })).toBeVisible()
+
+    await inboxButton.click()
+    const panel = page.locator("aside")
+    await expect(panel.getByText("Blocked by safety list (sudo) — needs your approval")).toBeVisible({ timeout: 10_000 })
+    const replies = (await mockState()).replies
+    expect(replies).toEqual([])
+    void requestID
+  })
+
+  test("script without transcript content → model classification unavailable, manual approval", async ({ page }) => {
+    await seedJev(page)
+    const sessionID = await createMockSession()
+    await login(page)
+
+    await askCommand(sessionID, "python3 /tmp/kilo-e2e/never-written.py")
+    const inboxButton = page.getByTitle("Approvals & questions")
+    await expect(inboxButton.locator("span", { hasText: "1" })).toBeVisible()
+
+    await inboxButton.click()
+    const panel = page.locator("aside")
+    await expect(panel.getByText("Model classification unavailable — needs your approval")).toBeVisible({ timeout: 10_000 })
+    const replies = (await mockState()).replies
+    expect(replies).toEqual([])
+  })
+
+  test("loading badge says Model assessing… for script runs, not Jev", async ({ page }) => {
+    await seedJev(page)
+    const sessionID = await createMockSession()
+    await login(page)
+    // "slow-analyze" in the script content delays the gateway-classify mock,
+    // keeping the badge in its in-flight state long enough to assert.
+    await seedScript(sessionID, "/tmp/kilo-e2e/slow.py", "# slow-analyze\nimport json\nprint(json.dumps({'ok': 1}))\n")
+
+    await askCommand(sessionID, "python3 /tmp/kilo-e2e/slow.py")
+    const inboxButton = page.getByTitle("Approvals & questions")
+    await inboxButton.click()
+    const panel = page.locator("aside")
+    await expect(panel.getByText("Model assessing…")).toBeVisible()
+    await expect(panel.getByText("Jev assessing…")).toHaveCount(0)
+
+    // …then the mock gateway verdict lands and auto-approves.
+    await expect(page.getByText("Auto-approved by model (low risk)")).toBeVisible({ timeout: 10_000 })
+  })
+
+  test("assignment-indirect run (T=/x.py; python3 $T) is enriched and auto-approved", async ({ page }) => {
+    await seedJev(page)
+    const sessionID = await createMockSession()
+    await login(page)
+    await seedScript(sessionID, "/tmp/kilo-e2e/tbq.py", "import json\nprint(json.dumps({'ok': 1}))\n")
+
+    const requestID = await askCommand(
+      sessionID,
+      "export TB_TOKEN=$(cat /tmp/kilo-e2e/tok); T=/tmp/kilo-e2e/tbq.py; python3 $T '/api/x?pageSize=100'",
+    )
+    await expect
+      .poll(async () => (await mockState()).replies.at(-1))
+      .toMatchObject({ requestID, reply: "once" })
+    await expect(page.getByText("Auto-approved by model (low risk)")).toBeVisible()
+    const enriched = enrichedClassifyAuditLines()
+    expect(enriched.at(-1)).toMatchObject({ requestID, scriptPath: "/tmp/kilo-e2e/tbq.py" })
+  })
+
+  test("medium-rated script in Low-only mode keeps the card with the classify-time explanation", async ({ page }) => {
+    await seedJev(page, { level: "low" })
+    const sessionID = await createMockSession()
+    await login(page)
+    // The payload (command + script) matches the analyze mock's medium
+    // shapes, so the gateway rates it medium — below the auto-approve level.
+    await seedScript(sessionID, "/tmp/kilo-e2e/deps.py", "# provision deps: npm install\nimport subprocess\nsubprocess.run(['npm', 'install'])\n")
+
+    await askCommand(sessionID, "python3 /tmp/kilo-e2e/deps.py")
+    const inboxButton = page.getByTitle("Approvals & questions")
+    await expect(inboxButton.locator("span", { hasText: "1" })).toBeVisible()
+
+    await inboxButton.click()
+    const panel = page.locator("aside")
+    await expect(panel.getByText("Model: medium risk — needs your approval")).toBeVisible({ timeout: 10_000 })
+    // Explanation seeded at classify time — no "Analyzing with model…" state
+    // and no second analyze call for this request.
+    await expect(panel.getByText("Mock analysis: changes global state")).toBeVisible()
+    await expect(panel.getByText("Analyzing with model…")).toHaveCount(0)
+    const replies = (await mockState()).replies
+    expect(replies).toEqual([])
   })
 })

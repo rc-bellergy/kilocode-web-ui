@@ -1,13 +1,21 @@
 import { useStore } from "../store"
+import { referencesPythonScript } from "../lib/jevScript"
 import type { JevAnalysis, JevVerdict } from "../lib/types"
 
 function jevBadgeNode(
   verdict: JevVerdict | "unavailable" | undefined,
   autoApprove: boolean,
   level: "low+medium" | "low",
+  scriptCase: boolean,
 ) {
   if (verdict === undefined) {
-    return <span className="mt-2 inline-block rounded bg-zinc-800 px-2 py-0.5 text-xs text-zinc-400">Jev assessing…</span>
+    // Script runs are routed to the analysis gateway, not Jev — the loading
+    // badge must say so (client-side mirror of the server's detection).
+    return (
+      <span className="mt-2 inline-block rounded bg-zinc-800 px-2 py-0.5 text-xs text-zinc-400">
+        {scriptCase ? "Model assessing…" : "Jev assessing…"}
+      </span>
+    )
   }
   if (verdict === "unavailable") {
     return (
@@ -20,6 +28,46 @@ function jevBadgeNode(
     return (
       <span className="mt-2 inline-block rounded bg-red-500/15 px-2 py-0.5 text-xs text-red-300">
         Blocked by safety list ({verdict.blockedBy}) — needs your approval
+      </span>
+    )
+  }
+  // Gateway script verdicts (LLM-rated .py runs): "Model:" wording, and a
+  // null risk means every fallback (no content / disabled / gateway error)
+  // — never auto-approved, always manual.
+  if (verdict.source === "gateway") {
+    if (verdict.risk === null) {
+      return (
+        <span className="mt-2 inline-block rounded bg-amber-500/15 px-2 py-0.5 text-xs text-amber-300">
+          Model classification unavailable — needs your approval
+        </span>
+      )
+    }
+    const auto = autoApprove && (verdict.risk === "low" || (level === "low+medium" && verdict.risk === "medium"))
+    if (verdict.risk === "high") {
+      return (
+        <span className="mt-2 inline-block rounded bg-red-500/15 px-2 py-0.5 text-xs font-semibold text-red-300">
+          AI categorised this request &ldquo;HIGH&rdquo; risk! Needs your approval
+        </span>
+      )
+    }
+    if (!auto) {
+      return (
+        <span className="mt-2 inline-block rounded bg-amber-500/15 px-2 py-0.5 text-xs text-amber-300">
+          Model: {verdict.risk} risk — needs your approval
+        </span>
+      )
+    }
+    return (
+      <span className="mt-2 inline-block rounded bg-emerald-500/15 px-2 py-0.5 text-xs text-emerald-300">
+        Model: {verdict.risk} risk — auto-approved
+      </span>
+    )
+  }
+  if (verdict.risk === null) {
+    // Defensive: only gateway fallbacks produce null risk in practice.
+    return (
+      <span className="mt-2 inline-block rounded bg-amber-500/15 px-2 py-0.5 text-xs text-amber-300">
+        Jev unavailable — manual approval needed
       </span>
     )
   }
@@ -89,6 +137,14 @@ export default function JevAssessment({ requestID }: { requestID: string }) {
   const verdicts = useStore((s) => s.jevVerdicts)
   const analyses = useStore((s) => s.jevAnalyses)
   const analysisSettings = useStore((s) => s.jevAnalysisSettings)
+  // Command lookup for the script-case label; the permission is pruned with
+  // its verdict, so the find is short-lived.
+  const command = useStore((s) => {
+    const p = s.permissions.find((entry) => entry.id === requestID)
+    const c = p?.metadata?.command
+    return typeof c === "string" ? c : ""
+  })
+  const scriptCase = referencesPythonScript(command)
   if (!autoApprove) return null
   if (verdicts[requestID] === undefined && available === false) return null
   // The analysis block follows the server-side switch immediately — including
@@ -98,7 +154,7 @@ export default function JevAssessment({ requestID }: { requestID: string }) {
   const analysisEnabled = analysisSettings?.enabled === true
   return (
     <div>
-      {jevBadgeNode(verdicts[requestID], autoApprove, level)}
+      {jevBadgeNode(verdicts[requestID], autoApprove, level, scriptCase)}
       {analysisEnabled && jevAnalysisNode(analyses[requestID])}
     </div>
   )

@@ -914,6 +914,55 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
           json(res, 200, { ok: true })
           return
         }
+        case "/__control/append-tool": {
+          // Seed a completed tool part (write/edit/…) with arbitrary
+          // state.input — drives the Jev script-enrichment transcript
+          // lookup without emitting events.
+          const sid = String(body.sessionID)
+          const s = state.sessions.get(sid)
+          if (!s) return json(res, 404, { error: "session not found" })
+          const now = Date.now()
+          const messageID = makeID("msg_")
+          const tool = String(body.tool ?? "write")
+          const input = (body.input ?? {}) as Record<string, unknown>
+          const status = String(body.status ?? "completed")
+          const toolState =
+            status === "completed"
+              ? { status, input, output: String(body.output ?? "ok"), title: tool, time: { start: now, end: now } }
+              : status === "error"
+                ? { status, input, error: String(body.error ?? "mock tool failure"), time: { start: now, end: now } }
+                : status === "running"
+                  ? { status, input, title: tool, time: { start: now } }
+                  : { status, input, raw: JSON.stringify(input) }
+          s.messages.push({
+            info: {
+              id: messageID,
+              sessionID: sid,
+              role: "assistant",
+              time: { created: now, completed: now },
+              parentID: "",
+              modelID: "mock-tiny",
+              providerID: "mock-provider",
+              mode: "code",
+              agent: "code",
+              cost: 0,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            },
+            parts: [
+              {
+                id: makeID("prt_"),
+                sessionID: sid,
+                messageID,
+                type: "tool",
+                callID: `call${ascendingHex()}${randomTail()}`,
+                tool,
+                state: toolState,
+              },
+            ],
+          })
+          json(res, 200, { ok: true })
+          return
+        }
         case "/__control/exit": {
           json(res, 200, { ok: true })
           setTimeout(() => process.exit(0), 50)
