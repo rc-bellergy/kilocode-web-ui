@@ -91,6 +91,37 @@ test.describe("E2E-4 chat transcript", () => {
     await expect(card.getByRole("button", { name: /run tests/i })).toBeEnabled()
   })
 
+  test("open_plan card opens the plan viewer overlay", async ({ page }) => {
+    const sessionID = await createMockSession()
+    await openSession(page, sessionID)
+    await sendPrompt(page, "show the plan +PLAN")
+
+    const card = page.getByTestId("plan-card")
+    await expect(card).toBeVisible()
+    const view = card.getByRole("button", { name: /view plan/i })
+    await expect(view).toBeVisible()
+
+    await view.click()
+    const viewer = page.getByTestId("plan-viewer")
+    await expect(viewer).toBeVisible()
+    await expect(viewer.getByRole("heading", { name: "Mock plan" })).toBeVisible()
+    await expect(viewer.getByText("First step")).toBeVisible()
+    await expect(viewer.locator("pre")).toContainText("const answer = 42")
+
+    // Close via the ✕ button: overlay unmounts, transcript is still there
+    // (overlay, not navigation) and the URL never changed.
+    await viewer.getByRole("button", { name: "Close plan viewer" }).click()
+    await expect(viewer).toHaveCount(0)
+    await expect(page).toHaveURL(new RegExp(`/session/${sessionID}$`))
+    await expect(page.getByText("Mock reply: done.")).toBeVisible()
+
+    // Reopen and close via Escape.
+    await view.click()
+    await expect(page.getByTestId("plan-viewer")).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(page.getByTestId("plan-viewer")).toHaveCount(0)
+  })
+
   test("markdown renders and <script> is sanitized away (XSS)", async ({ page }) => {
     const sessionID = await createMockSession()
     await openSession(page, sessionID)

@@ -62,6 +62,7 @@ interface AppState {
   toast: string | null
   permissionInboxOpen: boolean
   unreadCompleted: string[]
+  planViewer: { path: string } | null
 
   // jev auto-approve (persisted toggles + live classification state)
   jevAutoApprove: boolean
@@ -112,6 +113,8 @@ interface AppState {
   logout: () => Promise<void>
   showToast: (msg: string) => void
   setPermissionInboxOpen: (open: boolean) => void
+  openPlanViewer: (path: string) => void
+  closePlanViewer: () => void
   handleEvent: (event: KiloEvent) => void
 }
 
@@ -308,6 +311,7 @@ export const useStore = create<AppState>((set, get) => ({
   toast: null,
   permissionInboxOpen: false,
   unreadCompleted: [],
+  planViewer: null,
   jevAutoApprove: loadJevAutoApprove(),
   jevAutoLevel: loadJevAutoLevel(),
   jevAvailable: null,
@@ -714,6 +718,14 @@ export const useStore = create<AppState>((set, get) => ({
 
   setPermissionInboxOpen(open) {
     set({ permissionInboxOpen: open })
+  },
+
+  openPlanViewer(path) {
+    set({ planViewer: { path } })
+  },
+
+  closePlanViewer() {
+    set({ planViewer: null })
   },
 
   handleEvent(event) {

@@ -1,20 +1,9 @@
-import DOMPurify from "dompurify"
-import { marked } from "marked"
 import { useMemo, useState } from "react"
 import type { Message, Part, QuestionItem, ToolState } from "../lib/types"
 import { useStore } from "../store"
+import Markdown from "./Markdown"
+import PlanCard from "./PlanCard"
 import QuestionForm from "./QuestionForm"
-
-marked.setOptions({ async: false, gfm: true, breaks: true })
-
-function renderMarkdown(text: string): string {
-  return DOMPurify.sanitize(marked.parse(text) as string)
-}
-
-function Markdown({ text }: { text: string }) {
-  const html = useMemo(() => renderMarkdown(text), [text])
-  return <div className="md" dangerouslySetInnerHTML={{ __html: html }} />
-}
 
 function Json({ value, label }: { value: unknown; label: string }) {
   const [open, setOpen] = useState(true)
@@ -525,7 +514,9 @@ function PartView({ part, index }: { part: Part; index: number }) {
         </details>
       )
     case "tool":
-      return part.tool === "question" ? <QuestionToolCard part={part} /> : <ToolCard part={part} />
+      if (part.tool === "question") return <QuestionToolCard part={part} />
+      if (part.tool === "open_plan" || part.tool === "plan_exit") return <PlanCard part={part} />
+      return <ToolCard part={part} />
     case "file":
       return (
         <div className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/50 px-3 py-2 text-sm">

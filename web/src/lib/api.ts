@@ -65,6 +65,10 @@ export const api = {
     agents: (d: string | null) => json<import("./types").Agent[]>(`/api/kilo/agent${dir(d)}`),
     providers: (d: string | null) => json<import("./types").ProviderList>(`/api/kilo/provider${dir(d)}`),
     favourites: () => json<{ favourites: import("./types").Favourite[] }>("/api/favourites"),
+    fileContent: (d: string | null, path: string) =>
+      json<import("./types").FileContent>(
+        `/api/kilo/file/content?path=${encodeURIComponent(path)}${d ? `&directory=${encodeURIComponent(d)}` : ""}`,
+      ),
     jevStatus: () => json<import("./types").JevStatus>("/api/jev/status"),
     jevSettings: () => json<{ jevAnalysis: import("./types").JevAnalysisSettings }>("/api/settings"),
   },

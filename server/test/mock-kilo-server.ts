@@ -64,6 +64,7 @@ export interface MockState {
   questionReplies: { requestID: string; answers: string[][] | null; rejected: boolean }[]
   aborts: string[]
   prompts: { sessionID: string; body: Record<string, unknown> }[]
+  planFiles: Map<string, string>
   lastEventIDs: (string | undefined)[]
   eventDelayMs: number
   hung: Set<string>
@@ -175,6 +176,7 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
     questionReplies: [],
     aborts: [],
     prompts: [],
+    planFiles: new Map(),
     lastEventIDs: [],
     eventDelayMs: 25,
     hung: new Set(),
@@ -392,6 +394,42 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
         output: "Suggested 2 actions",
         title: "suggest",
         time: { start: Date.now(), end: Date.now() },
+      }
+      emit("message.part.updated", { sessionID, part: { ...tool }, time: Date.now() })
+      await sleep()
+    }
+
+    // open_plan tool part: seeds the fixture plan file and walks the tool
+    // through pending → running → completed (with the metadata.plan contract
+    // of the real open_plan tool).
+    if (wants("+PLAN")) {
+      const planPath = `${session.directory.replace(/\/+$/, "")}/.kilo/plans/mock-plan.md`
+      state.planFiles.set(
+        planPath,
+        "# Mock plan\n\n- First step\n- Second step\n- Third step\n\n```ts\nconst answer = 42\n```\n",
+      )
+      const tool: Record<string, unknown> = {
+        id: makeID("prt_"),
+        sessionID,
+        messageID: assistant.info.id,
+        type: "tool",
+        callID: `call${ascendingHex()}${randomTail()}`,
+        tool: "open_plan",
+        state: { status: "pending", input: { path: planPath }, raw: JSON.stringify({ path: planPath }) },
+      }
+      assistant.parts.push(tool)
+      emit("message.part.updated", { sessionID, part: { ...tool }, time: Date.now() })
+      await sleep()
+      tool.state = { status: "running", input: { path: planPath }, title: "Opening plan", time: { start: Date.now() } }
+      emit("message.part.updated", { sessionID, part: { ...tool }, time: Date.now() })
+      await sleep()
+      tool.state = {
+        status: "completed",
+        input: { path: planPath },
+        output: `Opened plan at ${planPath} for review.`,
+        title: "Opening plan",
+        time: { start: Date.now(), end: Date.now() },
+        metadata: { plan: planPath, open: true },
       }
       emit("message.part.updated", { sessionID, part: { ...tool }, time: Date.now() })
       await sleep()
@@ -764,6 +802,16 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
         return
       }
 
+      // Experimental kilo file route (SDK file.read contract).
+      if (url.pathname === "/file/content" && req.method === "GET") {
+        const filePath = url.searchParams.get("path")
+        if (!filePath) return json(res, 400, { error: "path required" })
+        const content = state.planFiles.get(filePath)
+        if (content === undefined) return json(res, 404, { error: "file not found" })
+        json(res, 200, { type: "text", content })
+        return
+      }
+
       res.writeHead(404, { "content-type": "application/json" })
       res.end(JSON.stringify({ error: `mock kilo: no route ${req.method} ${url.pathname}` }))
     })().catch((err) => {
@@ -807,6 +855,7 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
           state.questionReplies = []
           state.aborts = []
           state.prompts = []
+          state.planFiles = new Map()
           state.hung = new Set()
           silenced.clear()
           void keepSessions
@@ -963,6 +1012,11 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
           json(res, 200, { ok: true })
           return
         }
+        case "/__control/plan-file": {
+          state.planFiles.set(String(body.path), String(body.content ?? ""))
+          json(res, 200, { ok: true })
+          return
+        }
         case "/__control/exit": {
           json(res, 200, { ok: true })
           setTimeout(() => process.exit(0), 50)
@@ -1002,6 +1056,7 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
             state.questionReplies = []
             state.aborts = []
             state.prompts = []
+            state.planFiles = new Map()
             state.hung = new Set()
           },
           close: () =>

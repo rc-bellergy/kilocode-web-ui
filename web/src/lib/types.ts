@@ -44,8 +44,15 @@ export type SessionStatus =
 export type ToolState =
   | { status: "pending"; input: Record<string, unknown>; raw: string }
   | { status: "running"; input: Record<string, unknown>; title?: string; time: { start: number } }
-  | { status: "completed"; input: Record<string, unknown>; output: string; title: string; time: { start: number; end: number } }
+  | { status: "completed"; input: Record<string, unknown>; output: string; title: string; time: { start: number; end: number }; metadata?: Record<string, unknown> }
   | { status: "error"; input: Record<string, unknown>; error: string; time: { start: number; end: number } }
+
+/** GET /file/content (kilo experimental file route). */
+export interface FileContent {
+  type: "text" | "binary"
+  content: string
+  mimeType?: string
+}
 
 export type Part =
   | { id: string; sessionID: string; messageID: string; type: "text"; text: string; time?: { start: number; end?: number } }

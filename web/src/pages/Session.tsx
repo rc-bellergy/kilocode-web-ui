@@ -4,6 +4,7 @@ import JevAssessment from "../components/JevAssessment"
 import MessageList, { hasQuestionPart } from "../components/MessageList"
 import ModeSelect from "../components/ModeSelect"
 import ModelSelect from "../components/ModelSelect"
+import PlanViewer from "../components/PlanViewer"
 import QuestionForm from "../components/QuestionForm"
 import { useStore } from "../store"
 
@@ -26,6 +27,8 @@ export default function Session() {
   const questions = useStore((s) => s.questions)
   const replyQuestion = useStore((s) => s.replyQuestion)
   const rejectQuestion = useStore((s) => s.rejectQuestion)
+  const planViewer = useStore((s) => s.planViewer)
+  const closePlanViewer = useStore((s) => s.closePlanViewer)
 
   const [text, setText] = useState("")
   const [rejecting, setRejecting] = useState<string | null>(null)
@@ -298,6 +301,8 @@ function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
           </div>
         </div>
       </div>
+
+      {planViewer && <PlanViewer path={planViewer.path} onClose={closePlanViewer} />}
     </div>
   )
 }
