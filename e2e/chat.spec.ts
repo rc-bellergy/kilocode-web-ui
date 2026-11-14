@@ -26,23 +26,27 @@ test.describe("E2E-4 chat transcript", () => {
     expect(sawPartial).toBe(true)
   })
 
-  test("reasoning collapses into a details block", async ({ page }) => {
+  test("reasoning expands by default and collapses on click", async ({ page }) => {
     const sessionID = await createMockSession()
     await openSession(page, sessionID)
     await sendPrompt(page, "hello")
     await expect(page.getByText("Reasoning", { exact: true })).toBeVisible()
-    await expect(page.getByText(/Mock reasoning about the request/)).toBeAttached()
+    await expect(page.getByText(/Mock reasoning about the request/)).toBeVisible()
+    await page.getByText("Reasoning", { exact: true }).click()
+    await expect(page.getByText(/Mock reasoning about the request/)).toBeHidden()
   })
 
-  test("tool card renders the completed state with output", async ({ page }) => {
+  test("tool card collapses by default and expands on header click", async ({ page }) => {
     const sessionID = await createMockSession()
     await openSession(page, sessionID)
     await sendPrompt(page, "run a tool +TOOL")
-    // VS Code-style Shell card: icon + "Shell · <description>", then one
-    // terminal block with the highlighted command and the raw output inline.
-    const card = page.locator("div.rounded-xl", { hasText: "echo mock" })
+    // VS Code-style Shell card: the header row is always visible; the
+    // terminal block (command + output) stays hidden until clicked.
+    const card = page.locator("div.rounded-xl", { hasText: "Shell" })
     await expect(card).toBeVisible()
     await expect(card.getByText("Shell", { exact: true })).toBeVisible()
+    await expect(card.getByText("mock tool output")).toBeHidden()
+    await card.getByRole("button", { name: /Shell/ }).click()
     await expect(card.getByText("$", { exact: true })).toBeVisible()
     await expect(card.getByText("echo mock").first()).toBeVisible()
     await expect(card.getByText("mock tool output")).toBeVisible()
