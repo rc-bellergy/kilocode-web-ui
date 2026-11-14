@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import type { Message, Part, QuestionItem, ToolState } from "../lib/types"
 import { useStore } from "../store"
 import Markdown from "./Markdown"
@@ -217,6 +217,40 @@ function ToolCardHeader({ part, status }: { part: Extract<Part, { type: "tool" }
   )
 }
 
+/**
+ * Tool card shell whose body collapses behind a clickable header by default
+ * (VS Code parity). The header row toggles the body; a tool that errors
+ * auto-expands so the failure stays visible.
+ */
+function CollapsibleToolCard({
+  part,
+  status,
+  children,
+}: {
+  part: Extract<Part, { type: "tool" }>
+  status: ToolState["status"]
+  children: React.ReactNode
+}) {
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    if (status === "error") setOpen(true)
+  }, [status])
+  return (
+    <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="flex w-full items-center gap-2 text-left"
+      >
+        <span className="w-3 shrink-0 text-center text-[11px] text-zinc-500">{open ? "▾" : "▸"}</span>
+        <ToolCardHeader part={part} status={status} />
+      </button>
+      {open && <div className="mt-1">{children}</div>}
+    </div>
+  )
+}
+
 function ToolCard({ part }: { part: Extract<Part, { type: "tool" }> }) {
   const state: ToolState = part.state
   const status = state.status
@@ -225,8 +259,7 @@ function ToolCard({ part }: { part: Extract<Part, { type: "tool" }> }) {
   if (part.tool === "suggest") return <SuggestToolCard part={part} />
 
   return (
-    <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
-      <ToolCardHeader part={part} status={status} />
+    <CollapsibleToolCard part={part} status={status}>
       <Json value={state.input} label="input" />
       {status === "completed" && state.output && <Json value={state.output} label="output" />}
       {status === "error" && (
@@ -234,7 +267,7 @@ function ToolCard({ part }: { part: Extract<Part, { type: "tool" }> }) {
           {state.error}
         </pre>
       )}
-    </div>
+    </CollapsibleToolCard>
   )
 }
 
@@ -246,8 +279,7 @@ function BashToolCard({ part }: { part: Extract<Part, { type: "tool" }> }) {
   const output = status === "completed" ? state.output : undefined
 
   return (
-    <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
-      <ToolCardHeader part={part} status={status} />
+    <CollapsibleToolCard part={part} status={status}>
       {command !== null ? (
         <div className="mt-2 rounded-lg border border-zinc-800 bg-zinc-950 p-2.5">
           <CommandBlock command={command} />
@@ -265,7 +297,7 @@ function BashToolCard({ part }: { part: Extract<Part, { type: "tool" }> }) {
           {state.error}
         </pre>
       )}
-    </div>
+    </CollapsibleToolCard>
   )
 }
 
@@ -508,7 +540,7 @@ function PartView({ part, index }: { part: Part; index: number }) {
       return <Markdown text={part.text} />
     case "reasoning":
       return (
-        <details className="rounded-lg border border-zinc-800/80 bg-zinc-900/40 px-3 py-2 [&_summary]:cursor-pointer">
+        <details open className="rounded-lg border border-zinc-800/80 bg-zinc-900/40 px-3 py-2 [&_summary]:cursor-pointer">
           <summary className="text-xs italic text-zinc-500">Reasoning</summary>
           <div className="mt-2 whitespace-pre-wrap text-sm text-zinc-400">{part.text}</div>
         </details>
