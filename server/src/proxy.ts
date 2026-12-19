@@ -221,7 +221,7 @@ function sendUpstreamResponse(upstream: UpstreamResponse, res: Response) {
   upstream.headers.forEach((value, name) => {
     const lower = name.toLowerCase()
     if (HOP_HEADERS.has(lower) || lower === "content-encoding" || lower === "content-length") return
-    if (lower === "set-cookie") return
+    if (lower === "set-cookie" || lower.startsWith("access-control-")) return
     res.setHeader(name, value)
   })
   if (!upstream.body) {

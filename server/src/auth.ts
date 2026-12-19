@@ -54,12 +54,41 @@ export function passwordMatches(input: unknown): boolean {
   return crypto.timingSafeEqual(a, b)
 }
 
-const cookieOpts = {
-  httpOnly: true,
-  sameSite: "lax" as const,
-  secure: process.env.COOKIE_SECURE === "1",
-  path: "/",
-  maxAge: SESSION_TTL_MS,
+function firstHeaderValue(value: string | string[] | undefined): string | undefined {
+  const raw = Array.isArray(value) ? value[0] : value
+  return raw?.split(",")[0]?.trim() || undefined
+}
+
+function isSecureRequest(req: Request): boolean {
+  if (process.env.COOKIE_SECURE === "1") return true
+  if (process.env.COOKIE_SECURE === "0") return false
+  const proto = firstHeaderValue(req.headers["x-forwarded-proto"])?.toLowerCase()
+  return Boolean(req.secure || proto === "https")
+}
+
+function cookieOptsFor(req: Request) {
+  return {
+    httpOnly: true,
+    sameSite: "lax" as const,
+    secure: isSecureRequest(req),
+    path: "/",
+    maxAge: SESSION_TTL_MS,
+  }
+}
+
+function parseExtraAllowedHosts(raw: string | undefined): Set<string> {
+  const hosts = new Set<string>()
+  if (!raw) return hosts
+  for (const item of raw.split(",")) {
+    const trimmed = item.trim()
+    if (!trimmed) continue
+    try {
+      hosts.add(trimmed.includes("://") ? new URL(trimmed).host.toLowerCase() : trimmed.toLowerCase())
+    } catch {
+      /* ignore malformed entry */
+    }
+  }
+  return hosts
 }
 
 // In-memory login rate limit (P1-1): per IP + global buckets of failures.
@@ -117,18 +146,63 @@ export function authRoutes(app: import("express-serve-static-core").Router) {
       return
     }
     ipBuckets.delete(ip)
-    res.cookie(COOKIE_NAME, makeToken(), cookieOpts)
+    res.cookie(COOKIE_NAME, makeToken(), cookieOptsFor(req))
     res.json({ ok: true })
   })
 
-  app.post("/logout", (_req: Request, res: Response) => {
-    res.clearCookie(COOKIE_NAME, { path: "/" })
+  app.post("/logout", (req: Request, res: Response) => {
+    res.clearCookie(COOKIE_NAME, {
+      path: "/",
+      httpOnly: true,
+      sameSite: "lax",
+      secure: isSecureRequest(req),
+    })
     res.json({ ok: true })
   })
 
   app.get("/session", (req: Request, res: Response) => {
     res.json({ authenticated: verifyToken(req.cookies?.[COOKIE_NAME]) })
   })
+}
+
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"])
+
+/**
+ * Block cross-origin browser writes (CSRF / DNS rebinding / sibling-subdomain
+ * SameSite=Lax requests). Non-browser CLI clients without Origin/Sec-Fetch-Site
+ * continue to work when bound to loopback.
+ */
+export function requireSameOrigin(req: Request, res: Response, next: NextFunction) {
+  if (SAFE_METHODS.has(req.method.toUpperCase())) return next()
+
+  const origin = firstHeaderValue(req.headers.origin)
+  if (origin) {
+    let originHost: string
+    try {
+      originHost = new URL(origin).host.toLowerCase()
+    } catch {
+      res.status(403).json({ error: "Cross-origin request blocked" })
+      return
+    }
+    const allowed = parseExtraAllowedHosts(process.env.ALLOWED_ORIGINS)
+    const host = firstHeaderValue(req.headers.host)?.toLowerCase()
+    const fwdHost = firstHeaderValue(req.headers["x-forwarded-host"])?.toLowerCase()
+    if (host) allowed.add(host)
+    if (fwdHost) allowed.add(fwdHost)
+    if (!originHost || !allowed.has(originHost)) {
+      res.status(403).json({ error: "Cross-origin request blocked" })
+      return
+    }
+    return next()
+  }
+
+  const fetchSite = firstHeaderValue(req.headers["sec-fetch-site"])?.toLowerCase()
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+    res.status(403).json({ error: "Cross-origin request blocked" })
+    return
+  }
+
+  next()
 }
 
 /** Require a valid session for everything under /api (auth and health are handled before this). */
