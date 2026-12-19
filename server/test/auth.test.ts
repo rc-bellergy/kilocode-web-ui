@@ -97,6 +97,19 @@ describe("login endpoint", () => {
     if (process.env.COOKIE_SECURE === "1") expect(setCookie).toContain("Secure")
   })
 
+  it("sets Secure automatically when behind an HTTPS proxy (X-Forwarded-Proto)", async () => {
+    const res = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-proto": "https",
+      },
+      body: JSON.stringify({ password: expectedPassword }),
+    })
+    expect(res.status).toBe(200)
+    expect(res.headers.get("set-cookie") ?? "").toContain("Secure")
+  })
+
   it("rate limits after repeated failures (429)", async () => {
     for (let i = 0; i < 10; i++) await login("wrong")
     const blocked = await login("wrong")
@@ -157,5 +170,64 @@ describe("requireAuth", () => {
     // app relies on the browser dropping it. We assert the endpoint works.
     const out = await fetch(`${base}/api/auth/logout`, { method: "POST" })
     expect(out.status).toBe(200)
+  })
+})
+
+describe("requireSameOrigin (CSRF / Origin check)", () => {
+  it("allows same-origin POST requests", async () => {
+    const res = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: base,
+      },
+      body: JSON.stringify({ password: expectedPassword }),
+    })
+    expect(res.status).toBe(200)
+  })
+
+  it("allows proxied POST when Origin matches X-Forwarded-Host", async () => {
+    const res = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://kilo.example.com",
+        "x-forwarded-host": "kilo.example.com",
+        "x-forwarded-proto": "https",
+      },
+      body: JSON.stringify({ password: expectedPassword }),
+    })
+    expect(res.status).toBe(200)
+  })
+
+  it("blocks cross-origin POST requests (including sibling subdomains and null Origin)", async () => {
+    const loginRes = await login(expectedPassword)
+    const cookie = loginRes.headers.get("set-cookie")!.split(";")[0]
+
+    for (const badOrigin of ["https://evil.example", "http://other.orb.local", "null"]) {
+      const res = await fetch(`${base}/api/kilo/session`, {
+        method: "POST",
+        headers: {
+          cookie,
+          origin: badOrigin,
+          "content-type": "text/plain",
+        },
+        body: "{}",
+      })
+      expect(res.status).toBe(403)
+    }
+  })
+
+  it("blocks browser Sec-Fetch-Site cross-site / same-site writes when Origin is omitted", async () => {
+    const loginRes = await login(expectedPassword)
+    const cookie = loginRes.headers.get("set-cookie")!.split(";")[0]
+
+    for (const site of ["cross-site", "same-site"]) {
+      const res = await fetch(`${base}/api/auth/logout`, {
+        method: "POST",
+        headers: { cookie, "sec-fetch-site": site },
+      })
+      expect(res.status).toBe(403)
+    }
   })
 })
