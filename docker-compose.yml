@@ -5,15 +5,10 @@ services:
     restart: unless-stopped
     init: true
     ports:
-      # Publish only on loopback plus the ZeroTier interface(s) (.env ZEROTIER_IP,
-      # optional ZEROTIER_IP_2). Never on 0.0.0.0: the LAN must not reach this
-      # service. The :? guard fails loudly when ZEROTIER_IP is unset/empty — an
-      # empty host IP would otherwise silently publish on ALL interfaces.
-      # ZEROTIER_IP_2 (second ZeroTier network) is optional: unset/empty falls
-      # back to the 127.0.0.2 loopback alias, never to 0.0.0.0.
+      # Publish only on loopback (127.0.0.1). External access goes through
+      # Cloudflare Tunnel + Cloudflare Access; never bind LAN or ZeroTier
+      # interfaces directly.
       - "127.0.0.1:5050:3100"
-      - "${ZEROTIER_IP:?ZEROTIER_IP must be set in .env (see .env.example)}:5050:3100"
-      - "${ZEROTIER_IP_2:-127.0.0.2}:5050:3100"
     env_file: .env
     environment:
       # Container viewpoint: kilo serve runs on the host (attach mode).
