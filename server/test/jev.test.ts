@@ -243,12 +243,21 @@ describe("blocklist", () => {
 })
 
 describe("redactSecrets", () => {
-  it("masks known token shapes", () => {
+  it("masks known token shapes, URL credentials, CLI password flags, env secrets, and PEM keys", () => {
     expect(redactSecrets("echo ghp_abcdef0123456789abcdef0123456789abcd")).not.toContain("ghp_")
     expect(redactSecrets("curl -H 'Authorization: bearer abcdef0123456789ABCDEF' https://x")).toContain("«redacted»")
+    expect(redactSecrets("curl -H 'Authorization: Basic dXNlcjpwYXNzMTIzNA==' https://x")).toContain("«redacted»")
     expect(redactSecrets("export KEY=AKIAABCDEFGHIJKLMNOP https://x")).toBe("export KEY=«redacted» https://x")
     expect(redactSecrets("curl -H 'token: a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4' https://x")).toContain("«redacted»")
     expect(redactSecrets("curl -H 'xoxb-1234567890-abcdef' https://x")).toContain("«redacted»")
+    expect(redactSecrets("psql postgres://admin:s3cr3t@db.internal:5432/app")).toBe(
+      "psql postgres://admin:«redacted»@db.internal:5432/app",
+    )
+    expect(redactSecrets("mysql --password=hunter2 -u root")).toBe("mysql --password=«redacted» -u root")
+    expect(redactSecrets("export OPENAI_API_KEY=supersecretvalue && ls")).toBe("export OPENAI_API_KEY=«redacted» && ls")
+    // Shell variable/command substitution references are preserved.
+    expect(redactSecrets("export TB_TOKEN=$(cat /tmp/tok); echo ok")).toBe("export TB_TOKEN=$(cat /tmp/tok); echo ok")
+    expect(redactSecrets("-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----")).toBe("«redacted»")
     expect(redactSecrets("git status")).toBe("git status")
   })
 })
@@ -370,7 +379,7 @@ describe("POST /api/jev/classify", () => {
     expect(res.status).toBe(504)
   })
 
-  it("audits every verdict to jev-audit.jsonl", async () => {
+  it("audits every verdict to jev-audit.jsonl with 0600 permissions", async () => {
     process.env.JEV_MOCK = "1"
     const cookie = await loginCookie()
     await classify(cookie, { requestID: "per_a1", command: "ls -la" })
@@ -379,6 +388,10 @@ describe("POST /api/jev/classify", () => {
     expect(lines[0]).toMatchObject({ requestID: "per_a1", risk: "low", source: "mock", kind: "classify" })
     expect(typeof lines[0].time).toBe("string")
     expect(lines[0].scores).toEqual(LOW_SCORES)
+    if (process.platform !== "win32") {
+      expect(fs.statSync(path.join(dataDir, "jev-audit.jsonl")).mode & 0o777).toBe(0o600)
+      expect(fs.statSync(dataDir).mode & 0o777).toBe(0o700)
+    }
   })
 
   it("truncates audited commands to 2000 chars", async () => {

@@ -403,12 +403,18 @@ function SuggestToolCard({ part }: { part: Extract<Part, { type: "tool" }> }) {
                     <path d="m9 6 6 6-6 6" />
                   </svg>
                 )}
-                <span className="min-w-0">
+                <span className="min-w-0 flex-1">
                   <span className="block text-sm font-medium text-zinc-100">
                     {a.label}
                     {used && <span className="ml-1.5 text-xs font-normal text-emerald-400">sent</span>}
                   </span>
                   {a.description && <span className="block text-xs text-zinc-500">{a.description}</span>}
+                  <span
+                    className="mt-1 block break-words whitespace-pre-wrap rounded bg-zinc-900/90 px-2 py-1 font-mono text-xs text-zinc-300"
+                    data-testid="suggest-action-prompt"
+                  >
+                    {a.prompt}
+                  </span>
                 </span>
               </button>
             )

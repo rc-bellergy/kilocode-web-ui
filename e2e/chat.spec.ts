@@ -78,7 +78,12 @@ test.describe("E2E-4 chat transcript", () => {
     await expect(card.getByText(/consider an independent review pass/)).toBeVisible()
 
     // Buttons unlock only once the suggesting turn has finished (session idle).
+    // Each button previews its exact verbatim prompt before the user clicks.
     const review = card.getByRole("button", { name: /review changes/i })
+    await expect(review.getByTestId("suggest-action-prompt")).toHaveText("/review uncommitted")
+    await expect(
+      card.getByRole("button", { name: /run tests/i }).getByTestId("suggest-action-prompt"),
+    ).toHaveText("npm test e2e/chat.spec.ts")
     await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible()
     await review.click()
 
@@ -126,13 +131,16 @@ test.describe("E2E-4 chat transcript", () => {
     await expect(page.getByTestId("plan-viewer")).toHaveCount(0)
   })
 
-  test("markdown renders and <script> is sanitized away (XSS)", async ({ page }) => {
+  test("markdown renders and strips scripts, forms, inputs, styles, and external images", async ({ page }) => {
     const sessionID = await createMockSession()
     await openSession(page, sessionID)
     await sendPrompt(page, "nasty +XSS")
     await expect(page.locator(".md strong", { hasText: "bold" })).toBeVisible()
-    const scripts = await page.locator(".md script").count()
-    expect(scripts).toBe(0)
+    expect(await page.locator(".md script").count()).toBe(0)
+    expect(await page.locator(".md form").count()).toBe(0)
+    expect(await page.locator(".md input").count()).toBe(0)
+    expect(await page.locator(".md style").count()).toBe(0)
+    expect(await page.locator(".md img").count()).toBe(0)
   })
 
   test("streaming output keeps the view scrolled to the bottom (P0-4)", async ({ page }) => {
