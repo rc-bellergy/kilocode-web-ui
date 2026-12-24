@@ -2,7 +2,15 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest"
 import http from "node:http"
 import type { AddressInfo } from "node:net"
 import { createApp } from "../src/app.js"
-import { makeToken, passwordMatches, resetLoginRateLimit, verifyToken } from "../src/auth.js"
+import {
+  assertAuthConfig,
+  clearActiveSessions,
+  makeToken,
+  passwordMatches,
+  resetLoginRateLimit,
+  revokeToken,
+  verifyToken,
+} from "../src/auth.js"
 
 const expectedPassword = process.env.KILO_WEB_PASSWORD ?? "kilo"
 
@@ -18,6 +26,7 @@ function startApp(): Promise<string> {
 
 beforeEach(async () => {
   resetLoginRateLimit()
+  clearActiveSessions()
   if (server) await new Promise<void>((r) => server.close(() => r()))
   base = await startApp()
 })
@@ -49,6 +58,14 @@ describe("token sign/verify", () => {
     expect(verifyToken(`x${token}`)).toBe(false)
   })
 
+  it("revokes an active token on revokeToken()", () => {
+    const token = makeToken()
+    expect(verifyToken(token)).toBe(true)
+    expect(revokeToken(token)).toBe(true)
+    expect(verifyToken(token)).toBe(false)
+    expect(revokeToken(token)).toBe(false)
+  })
+
   it("rejects malformed tokens (lastIndexOf boundary)", () => {
     expect(verifyToken(undefined)).toBe(false)
     expect(verifyToken("")).toBe(false)
@@ -76,6 +93,13 @@ describe("passwordMatches", () => {
   it("rejects length-mismatched input without throwing", () => {
     expect(passwordMatches(`${expectedPassword}extra`)).toBe(false)
     expect(passwordMatches(expectedPassword.slice(0, -1))).toBe(false)
+  })
+  it("fails closed in production when KILO_WEB_PASSWORD is unset", () => {
+    const prodEnv = { NODE_ENV: "production" } as NodeJS.ProcessEnv
+    expect(() => assertAuthConfig(prodEnv)).toThrow(/KILO_WEB_PASSWORD/)
+    expect(passwordMatches("kilo", prodEnv)).toBe(false)
+    expect(() => assertAuthConfig({ NODE_ENV: "production", KILO_WEB_PASSWORD: "secret" })).not.toThrow()
+    expect(passwordMatches("secret", { NODE_ENV: "production", KILO_WEB_PASSWORD: "secret" })).toBe(true)
   })
 })
 
@@ -161,15 +185,39 @@ describe("requireAuth", () => {
     expect(res.status).toBe(200)
   })
 
-  it("logout invalidates the session cookie", async () => {
+  it("logout revokes the session token server-side so cookie replay fails", async () => {
     const res = await login(expectedPassword)
     const cookie = res.headers.get("set-cookie")!.split(";")[0]
-    await fetch(`${base}/api/auth/logout`, { method: "POST", headers: { cookie } })
-    // Server-side sessions are stateless HMAC; logout clears the cookie
-    // client-side. The cookie value itself stays valid until expiry — the
-    // app relies on the browser dropping it. We assert the endpoint works.
-    const out = await fetch(`${base}/api/auth/logout`, { method: "POST" })
+    const before = await fetch(`${base}/api/auth/session`, { headers: { cookie } })
+    expect(await before.json()).toEqual({ authenticated: true })
+
+    const out = await fetch(`${base}/api/auth/logout`, { method: "POST", headers: { cookie } })
     expect(out.status).toBe(200)
+
+    // Replaying the captured cookie after logout must fail immediately.
+    const after = await fetch(`${base}/api/auth/session`, { headers: { cookie } })
+    expect(await after.json()).toEqual({ authenticated: false })
+    const apiRes = await fetch(`${base}/api/kilo/project`, { headers: { cookie } })
+    expect(apiRes.status).toBe(401)
+  })
+})
+
+describe("security headers", () => {
+  it("sets CSP, anti-clickjacking, nosniff, referrer-policy, and API no-store", async () => {
+    const res = await fetch(`${base}/api/health`)
+    expect(res.headers.get("x-frame-options")).toBe("DENY")
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff")
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer")
+    expect(res.headers.get("cache-control")).toBe("no-store")
+    const csp = res.headers.get("content-security-policy") ?? ""
+    expect(csp).toContain("default-src 'self'")
+    expect(csp).toContain("frame-ancestors 'none'")
+    expect(csp).toContain("form-action 'none'")
+    expect(csp).toContain("img-src 'self' data:")
+    expect(res.headers.get("strict-transport-security")).toBeNull()
+
+    const httpsRes = await fetch(`${base}/api/health`, { headers: { "x-forwarded-proto": "https" } })
+    expect(httpsRes.headers.get("strict-transport-security")).toContain("max-age=")
   })
 })
 

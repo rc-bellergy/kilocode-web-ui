@@ -1,10 +1,15 @@
 import "./env.js"
 import { createApp } from "./app.js"
+import { assertAuthConfig } from "./auth.js"
 import { kilo } from "./kilo.js"
 
+// Fail closed in production when KILO_WEB_PASSWORD is missing.
+assertAuthConfig()
+
 // 3100 by default: port 3000 is commonly taken by local dev stacks / containers.
+// Bind loopback by default; Docker explicitly sets HOST=0.0.0.0.
 const PORT = Number(process.env.PORT || 3100)
-const HOST = process.env.HOST || "0.0.0.0"
+const HOST = process.env.HOST || "127.0.0.1"
 
 const app = createApp()
 const server = app.listen(PORT, HOST, () => {

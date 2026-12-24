@@ -3,47 +3,129 @@ import type { NextFunction, Request, Response } from "express"
 import { kilo } from "./kilo.js"
 
 const COOKIE_NAME = "kw_session"
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000 // 7 days
+const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
+const MAX_ACTIVE_SESSIONS = 1_000
 
-const webPassword = process.env.KILO_WEB_PASSWORD
-if (!webPassword) {
-  console.warn("[auth] KILO_WEB_PASSWORD is not set; using default password \"kilo\". Set it in production!")
+/**
+ * Resolve the configured web password. In production (`NODE_ENV=production`),
+ * KILO_WEB_PASSWORD must be explicitly configured — fail closed instead of
+ * falling back to the dev default `"kilo"`.
+ */
+export function resolveWebPassword(env: NodeJS.ProcessEnv = process.env): string | null {
+  const configured = env.KILO_WEB_PASSWORD
+  if (configured && configured.length > 0) return configured
+  if (env.NODE_ENV === "production") return null
+  return "kilo"
+}
+
+/** Fail-closed startup guard: refuse to boot in production without KILO_WEB_PASSWORD. */
+export function assertAuthConfig(env: NodeJS.ProcessEnv = process.env): void {
+  if (!resolveWebPassword(env)) {
+    throw new Error("KILO_WEB_PASSWORD must be set when NODE_ENV=production")
+  }
+}
+
+function sessionTtlMs(env: NodeJS.ProcessEnv = process.env): number {
+  const hours = Number(env.SESSION_TTL_HOURS)
+  if (Number.isFinite(hours) && hours > 0) return Math.floor(hours * 60 * 60 * 1000)
+  return DEFAULT_SESSION_TTL_MS
+}
+
+if (!process.env.KILO_WEB_PASSWORD && process.env.NODE_ENV !== "production") {
+  console.warn('[auth] KILO_WEB_PASSWORD is not set; using default password "kilo". Set it in production!')
 }
 
 // Random per-start signing key: restarting the backend invalidates sessions (by design).
 const hmacKey = crypto.randomBytes(32)
 
+// In-memory active session registry (sid -> expiry timestamp) so logout can
+// revoke tokens server-side immediately instead of waiting for expiry.
+const activeSessions = new Map<string, number>()
+
+function pruneExpiredSessions(now = Date.now()): void {
+  for (const [sid, exp] of activeSessions) {
+    if (exp <= now) activeSessions.delete(sid)
+  }
+}
+
 function sign(payload: string): string {
   return crypto.createHmac("sha256", hmacKey).update(payload).digest("base64url")
 }
 
-export function makeToken(expiredMsAgo = 0): string {
-  const exp = Date.now() + SESSION_TTL_MS - expiredMsAgo
-  const payload = Buffer.from(JSON.stringify({ exp })).toString("base64url")
-  return `${payload}.${sign(payload)}`
+interface VerifiedPayload {
+  sid: string
+  exp: number
 }
 
-export function verifyToken(token: string | undefined): boolean {
-  if (!token) return false
+function parseVerifiedToken(token: string | undefined): VerifiedPayload | null {
+  if (!token) return null
   const dot = token.lastIndexOf(".")
-  if (dot <= 0) return false
+  if (dot <= 0) return null
   const payload = token.slice(0, dot)
   const sig = token.slice(dot + 1)
   const expected = sign(payload)
   const a = Buffer.from(sig)
   const b = Buffer.from(expected)
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null
   try {
-    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"))
-    return typeof data.exp === "number" && data.exp > Date.now()
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as { sid?: unknown; exp?: unknown }
+    if (typeof data.sid !== "string" || !data.sid || typeof data.exp !== "number") return null
+    return { sid: data.sid, exp: data.exp }
   } catch {
-    return false
+    return null
   }
 }
 
-export function passwordMatches(input: unknown): boolean {
+export function makeToken(expiredMsAgo = 0): string {
+  const now = Date.now()
+  const exp = now + sessionTtlMs() - expiredMsAgo
+  const sid = crypto.randomBytes(16).toString("base64url")
+  if (exp > now) {
+    pruneExpiredSessions(now)
+    while (activeSessions.size >= MAX_ACTIVE_SESSIONS) {
+      const oldest = activeSessions.keys().next().value
+      if (oldest === undefined) break
+      activeSessions.delete(oldest)
+    }
+    activeSessions.set(sid, exp)
+  }
+  const payload = Buffer.from(JSON.stringify({ sid, exp })).toString("base64url")
+  return `${payload}.${sign(payload)}`
+}
+
+export function verifyToken(token: string | undefined): boolean {
+  const data = parseVerifiedToken(token)
+  if (!data) return false
+  const now = Date.now()
+  if (data.exp <= now) {
+    activeSessions.delete(data.sid)
+    return false
+  }
+  const storedExp = activeSessions.get(data.sid)
+  if (storedExp === undefined) return false
+  if (storedExp <= now) {
+    activeSessions.delete(data.sid)
+    return false
+  }
+  return true
+}
+
+/** Revoke a session token server-side so replays fail immediately. */
+export function revokeToken(token: string | undefined): boolean {
+  const data = parseVerifiedToken(token)
+  if (!data) return false
+  return activeSessions.delete(data.sid)
+}
+
+/** Test hook: clear all server-side active sessions. */
+export function clearActiveSessions(): void {
+  activeSessions.clear()
+}
+
+export function passwordMatches(input: unknown, env: NodeJS.ProcessEnv = process.env): boolean {
   if (typeof input !== "string") return false
-  const expected = webPassword || "kilo"
+  const expected = resolveWebPassword(env)
+  if (!expected) return false
   const a = Buffer.from(input)
   const b = Buffer.from(expected)
   if (a.length !== b.length) {
@@ -59,7 +141,7 @@ function firstHeaderValue(value: string | string[] | undefined): string | undefi
   return raw?.split(",")[0]?.trim() || undefined
 }
 
-function isSecureRequest(req: Request): boolean {
+export function isSecureRequest(req: Request): boolean {
   if (process.env.COOKIE_SECURE === "1") return true
   if (process.env.COOKIE_SECURE === "0") return false
   const proto = firstHeaderValue(req.headers["x-forwarded-proto"])?.toLowerCase()
@@ -72,7 +154,7 @@ function cookieOptsFor(req: Request) {
     sameSite: "lax" as const,
     secure: isSecureRequest(req),
     path: "/",
-    maxAge: SESSION_TTL_MS,
+    maxAge: sessionTtlMs(),
   }
 }
 
@@ -151,6 +233,7 @@ export function authRoutes(app: import("express-serve-static-core").Router) {
   })
 
   app.post("/logout", (req: Request, res: Response) => {
+    revokeToken(req.cookies?.[COOKIE_NAME])
     res.clearCookie(COOKIE_NAME, {
       path: "/",
       httpOnly: true,

@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url"
 import cookieParser from "cookie-parser"
 import express from "express"
 import type { Express } from "express"
-import { authRoutes, healthHandler, requireAuth, requireSameOrigin } from "./auth.js"
+import { authRoutes, healthHandler, isSecureRequest, requireAuth, requireSameOrigin } from "./auth.js"
 import { favouritesRouter } from "./favourites.js"
 import { ipAllowlist, parseAllowlist } from "./ipAllowlist.js"
 import { jevRouter } from "./jev.js"
@@ -12,9 +12,33 @@ import { settingsRouter } from "./settings.js"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "form-action 'none'",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "object-src 'none'",
+].join("; ")
+
 export function createApp(): Express {
   const app = express()
   app.disable("x-powered-by")
+
+  // Baseline security headers on every response (SPA + API).
+  app.use((req, res, next) => {
+    res.setHeader("X-Frame-Options", "DENY")
+    res.setHeader("X-Content-Type-Options", "nosniff")
+    res.setHeader("Referrer-Policy", "no-referrer")
+    res.setHeader("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+    if (isSecureRequest(req)) {
+      res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    }
+    next()
+  })
 
   // IP allowlist first, before everything (health, auth, proxy, SPA included).
   // Parsed here so tests can rebuild the app with a different ALLOWED_IPS.
@@ -22,6 +46,10 @@ export function createApp(): Express {
   if (allow) app.use(ipAllowlist(allow))
 
   app.use(cookieParser())
+  app.use("/api", (_req, res, next) => {
+    res.setHeader("Cache-Control", "no-store")
+    next()
+  })
   app.use("/api", requireSameOrigin)
 
   // Health + auth (JSON bodies); everything else under /api needs a session.

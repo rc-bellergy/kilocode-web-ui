@@ -57,7 +57,8 @@ function scriptFromSegment(segment: string): boolean {
     let i = interpIdx + 1
     while (i < tokens.length) {
       const t = tokens[i]
-      if (t === "-c" || t === "-m") return false // inline code / module mode
+      if (t === "-c") return true // inline Python routes to gateway too
+      if (t === "-m") return false // module mode
       if (t.startsWith("-")) {
         i++
         continue
@@ -86,7 +87,13 @@ function scriptFromSegment(segment: string): boolean {
 
 /** True when the server routes this command to the gateway script path. */
 export function referencesPythonScript(command: string): boolean {
-  if (HEREDOC.test(command)) return false
+  if (HEREDOC.test(command)) {
+    const firstLine = command.split("\n", 1)[0] ?? command
+    for (const segment of firstLine.split(SEGMENT_SPLIT)) {
+      if (tokenize(segment).some((t) => PYTHON_TOKEN.test(t))) return true
+    }
+    return false
+  }
   for (const segment of command.split(SEGMENT_SPLIT)) {
     if (scriptFromSegment(segment)) return true
   }
