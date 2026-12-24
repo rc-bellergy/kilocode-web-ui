@@ -488,13 +488,15 @@ describe("POST /api/jev/analyze", () => {
     expect(body.risk).toBeNull()
   })
 
-  it("502 when Ollama returns HTTP 500", async () => {
+  it("502 when Ollama returns HTTP 500 without reflecting upstream response body", async () => {
     process.env.JEV_ANALYZE_URL = stubUrl
     stubMode = "http500"
     const cookie = await loginCookie()
     const res = await analyze(cookie, { requestID: "per_an9", command: "ls" })
     expect(res.status).toBe(502)
-    expect(await res.text()).toContain("analyze gateway HTTP 500")
+    const body = await res.text()
+    expect(body).toContain("analyze gateway HTTP 500")
+    expect(body).not.toContain("stub exploded")
   })
 
   it("504 when the analysis exceeds JEV_ANALYZE_TIMEOUT_MS", async () => {

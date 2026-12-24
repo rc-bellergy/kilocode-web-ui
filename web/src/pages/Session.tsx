@@ -174,7 +174,6 @@ function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
           {sessionPermissions.map((p) => {
             const description = typeof p.metadata?.description === "string" && p.metadata.description.trim() ? p.metadata.description : null
             const command = typeof p.metadata?.command === "string" ? p.metadata.command : null
-            const body = description ?? command
             return (
               <div key={p.id} className="relative rounded-xl border border-amber-500/50 bg-amber-500/5 p-3">
                 <button
@@ -202,9 +201,12 @@ function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
                     ))}
                   </div>
                 )}
-                {body !== null && (
+                {description !== null && (
+                  <p className="mt-2 text-xs text-zinc-400">{description}</p>
+                )}
+                {command !== null && (
                   <pre className="mt-2 overflow-x-auto rounded-lg bg-zinc-950 p-2 text-xs text-zinc-300">
-                    {body}
+                    {command}
                   </pre>
                 )}
                 {command !== null && <JevAssessment requestID={p.id} />}
