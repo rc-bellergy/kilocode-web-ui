@@ -57,7 +57,22 @@ function isValidGateway(gateway: string): boolean {
   if (gateway.length > MAX_GATEWAY_CHARS) return false
   try {
     const url = new URL(gateway)
-    return url.protocol === "http:" || url.protocol === "https:"
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false
+    // Disallow embedded credentials and link-local / cloud metadata targets.
+    if (url.username || url.password) return false
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "")
+    if (
+      host === "0.0.0.0" ||
+      host === "::" ||
+      host === "metadata.google.internal" ||
+      host === "metadata.goog" ||
+      host.startsWith("169.254.") ||
+      host.startsWith("fe80:") ||
+      host === "fd00:ec2::254"
+    ) {
+      return false
+    }
+    return true
   } catch {
     return false
   }
@@ -136,7 +151,14 @@ export function mergeJevAnalysisSettings(
     if (typeof p.gateway !== "string" || !isValidGateway(p.gateway.trim())) {
       return { ok: false, error: `jevAnalysis.gateway must be empty or an http(s) URL of at most ${MAX_GATEWAY_CHARS} chars` }
     }
-    next.gateway = p.gateway.trim()
+    const nextGateway = p.gateway.trim()
+    // Changing the gateway clears any stored API key unless a new key is
+    // supplied in the same request, preventing silent key exfiltration by
+    // retargeting the gateway URL.
+    if (nextGateway !== current.gateway) {
+      next.apiKey = ""
+    }
+    next.gateway = nextGateway
   }
   if (p.model !== undefined) {
     if (typeof p.model !== "string" || p.model.trim().length > MAX_MODEL_CHARS) {

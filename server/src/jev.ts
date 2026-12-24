@@ -344,7 +344,8 @@ export async function classifyScores(
       })
       if (!response.ok) {
         const detail = (await response.text().catch(() => "")).slice(0, 300)
-        throw new Error(`jev router HTTP ${response.status}: ${detail}`)
+        console.warn(`[jev] jev router HTTP ${response.status}: ${detail}`)
+        throw new Error(`jev router HTTP ${response.status}`)
       }
       const bodyText = await response.text()
       let payload: unknown
@@ -474,7 +475,8 @@ async function gatewayChat(opts: {
     })
     if (!response.ok) {
       const detail = (await response.text().catch(() => "")).slice(0, 300)
-      throw new Error(`${opts.label} HTTP ${response.status}: ${detail}`)
+      console.warn(`[jev] ${opts.label} HTTP ${response.status}: ${detail}`)
+      throw new Error(`${opts.label} HTTP ${response.status}`)
     }
     const payload = (await response.json().catch(() => null)) as {
       model?: unknown

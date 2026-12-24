@@ -60,7 +60,7 @@ test.describe("E2E-6 permission inbox", () => {
       .toMatchObject({ requestID: request3.id, reply: "reject", message: "use a safer command" })
   })
 
-  test("session approval card shows the agent description instead of repeating the command", async ({ page }) => {
+  test("session approval card shows both description and actual command", async ({ page }) => {
     const sessionID = await createMockSession()
     await openSession(page, sessionID)
     await control("/__control/permission", {
@@ -71,9 +71,9 @@ test.describe("E2E-6 permission inbox", () => {
     })
 
     await expect(page.getByText("Remove the e2e scratch directory")).toBeVisible()
-    // The command is already visible in the transcript tool card and the
-    // pattern chips — the approval box must not repeat it (VS Code parity).
-    await expect(page.getByText("rm -rf /tmp/kilo-e2e/scratch")).toHaveCount(0)
+    // The real command must always stay visible on the approval card so a
+    // model-supplied description cannot hide what will execute.
+    await expect(page.getByText("rm -rf /tmp/kilo-e2e/scratch")).toBeVisible()
 
     // The card stays actionable.
     await page.getByRole("button", { name: "Approve", exact: true }).click()

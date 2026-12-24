@@ -2,6 +2,11 @@ node_modules
 **/node_modules
 **/dist
 .env
+.env.*
+data
+secrets
+*.log
+scripts/jev-eval-results.jsonl
 .git
 .kilo
 test-results

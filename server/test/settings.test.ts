@@ -150,6 +150,9 @@ describe("PUT /api/settings", () => {
     const cookie = await loginCookie()
     expect((await putSettings(cookie, { jevAnalysis: { gateway: "ftp://x.example" } })).status).toBe(400)
     expect((await putSettings(cookie, { jevAnalysis: { gateway: "not a url" } })).status).toBe(400)
+    expect((await putSettings(cookie, { jevAnalysis: { gateway: "http://169.254.169.254/latest/meta-data" } })).status).toBe(400)
+    expect((await putSettings(cookie, { jevAnalysis: { gateway: "http://metadata.google.internal" } })).status).toBe(400)
+    expect((await putSettings(cookie, { jevAnalysis: { gateway: "http://user:pass@127.0.0.1:11434" } })).status).toBe(400)
     expect((await putSettings(cookie, { jevAnalysis: { gateway: `https://x.example/${"a".repeat(500)}` } })).status).toBe(400)
     expect((await putSettings(cookie, { jevAnalysis: { enabled: "yes" } })).status).toBe(400)
     expect((await putSettings(cookie, { jevAnalysis: { model: "x".repeat(201) } })).status).toBe(400)
@@ -188,6 +191,37 @@ describe("PUT /api/settings", () => {
     const cleared = (await (await getSettings(cookie)).json()) as { jevAnalysis: Record<string, unknown> }
     expect(cleared.jevAnalysis).toMatchObject({ apiKeySet: false, apiKeyHint: "" })
     expect(fs.readFileSync(path.join(dataDir, "settings.json"), "utf8")).not.toContain("sk-keepme")
+  })
+
+  it("clears the stored API key when the gateway URL changes without a new key", async () => {
+    const cookie = await loginCookie()
+    await putSettings(cookie, { jevAnalysis: { gateway: "https://original.example/v1", apiKey: "sk-original-1111" } })
+    // Saving the same gateway preserves the key.
+    const sameRes = await putSettings(cookie, { jevAnalysis: { gateway: "https://original.example/v1", model: "m-new" } })
+    expect((await sameRes.json() as { jevAnalysis: Record<string, unknown> }).jevAnalysis).toMatchObject({
+      apiKeySet: true,
+      apiKeyHint: "1111",
+    })
+    // Changing the gateway without supplying a new apiKey clears the stored key
+    // so it cannot be exfiltrated to a newly configured gateway.
+    const changedRes = await putSettings(cookie, { jevAnalysis: { gateway: stubUrl } })
+    expect((await changedRes.json() as { jevAnalysis: Record<string, unknown> }).jevAnalysis).toMatchObject({
+      gateway: stubUrl,
+      apiKeySet: false,
+      apiKeyHint: "",
+    })
+    const analyzeRes = await analyze(cookie, { requestID: "per_exfil", command: "ls" })
+    expect(analyzeRes.status).toBe(200)
+    expect(stubAuths[0]).toBeUndefined()
+    // Changing the gateway while supplying a new key stores the new key.
+    const rotatedRes = await putSettings(cookie, {
+      jevAnalysis: { gateway: `${stubUrl}/v1`, apiKey: "sk-rotated-2222" },
+    })
+    expect((await rotatedRes.json() as { jevAnalysis: Record<string, unknown> }).jevAnalysis).toMatchObject({
+      gateway: `${stubUrl}/v1`,
+      apiKeySet: true,
+      apiKeyHint: "2222",
+    })
   })
 
   it("trims a pasted key (trailing newline would break the Bearer header)", async () => {
