@@ -21,12 +21,12 @@ const PROJECT_B = "/tmp/kilo-e2e/project-b"
 const ALICE = "cs-alice@company.com"
 const BOB = "cs-bob@company.com"
 
-function writeAccessConfig(aliceProjects: string[]) {
+function writeAccessConfig(aliceProjects: string[], aliceEnabled = true) {
   fs.writeFileSync(
     path.join(dataDir, "access.json"),
     JSON.stringify({
       users: {
-        [ALICE]: { role: "member", projects: aliceProjects, agents: ["triage"] },
+        [ALICE]: { role: "member", enabled: aliceEnabled, projects: aliceProjects, agents: ["triage"] },
         [BOB]: { role: "member", projects: [PROJECT_A], agents: ["triage"] },
       },
     }),
@@ -39,6 +39,7 @@ const { createApp } = await import("../src/app.js")
 const { kilo } = await import("../src/kilo.js")
 const { clearJwksCache } = await import("../src/cfAccess.js")
 const { resetAccessCaches } = await import("../src/access.js")
+const { clearProxyCaches } = await import("../src/proxy.js")
 
 let server: http.Server
 let base: string
@@ -365,13 +366,29 @@ describe("member RBAC, triage lock, file boundary, and SSE filtering", () => {
     expect(mock.state.prompts[beforePrompts + 2]?.body.agent).toBe("code")
   })
 
-  it("enforces file content project boundaries", async () => {
+  it("enforces file content project boundaries and preserves relative paths", async () => {
     const dirA = encodeURIComponent(PROJECT_A)
-    const okRes = await fetch(`${base}/api/kilo/file/content?directory=${dirA}&path=${encodeURIComponent(".kilo/plans/p.md")}`, {
-      headers: aliceHeaders,
-    })
-    expect(okRes.status).toBe(200)
-    expect(((await okRes.json()) as { content: string }).content).toBe("# Plan A")
+    const realFetch = globalThis.fetch
+    let capturedFileUrl: string | null = null
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      if (urlStr.startsWith(`${mock.kiloUrl}/file/content`)) capturedFileUrl = urlStr
+      return realFetch(input, init)
+    }) as typeof fetch
+    try {
+      const okRes = await fetch(
+        `${base}/api/kilo/file/content?directory=${dirA}&path=${encodeURIComponent(".kilo/plans/p.md")}`,
+        { headers: aliceHeaders },
+      )
+      expect(okRes.status).toBe(200)
+      expect(((await okRes.json()) as { content: string }).content).toBe("# Plan A")
+      expect(capturedFileUrl).not.toBeNull()
+      const forwarded = new URL(capturedFileUrl!)
+      expect(forwarded.searchParams.get("directory")).toBe(PROJECT_A)
+      expect(forwarded.searchParams.get("path")).toBe(".kilo/plans/p.md")
+    } finally {
+      globalThis.fetch = realFetch
+    }
 
     const traversalRes = await fetch(
       `${base}/api/kilo/file/content?directory=${dirA}&path=${encodeURIComponent("../project-b/secret.md")}`,
@@ -431,6 +448,23 @@ describe("member RBAC, triage lock, file boundary, and SSE filtering", () => {
     ).toBe(403)
     expect(
       (await fetch(`${base}/api/kilo/question/${qDev.id}/reject`, { method: "POST", headers: aliceHeaders })).status,
+    ).toBe(403)
+    expect(
+      (
+        await fetch(`${base}/api/kilo/question/${qAlice.id}/reply?directory=${encodeURIComponent(PROJECT_B)}`, {
+          method: "POST",
+          headers: { ...aliceHeaders, "content-type": "application/json" },
+          body: JSON.stringify({ answers: [["PostgreSQL (Recommended)"]] }),
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await fetch(
+          `${base}/api/kilo/question/${qAlice.id}/reject?directory=${encodeURIComponent(PROJECT_A)}&directory=${encodeURIComponent(PROJECT_B)}`,
+          { method: "POST", headers: aliceHeaders },
+        )
+      ).status,
     ).toBe(403)
     expect(
       (
@@ -533,7 +567,12 @@ describe("member RBAC, triage lock, file boundary, and SSE filtering", () => {
     expect(adminText).toContain('"canOperate":true')
   }, 20_000)
 
-  it("revokes access immediately when project is removed from access.json", async () => {
+  it("revokes access immediately when project is removed from access.json and preserves triage locks on revoke or 5xx", async () => {
+    const readTriageStore = () =>
+      JSON.parse(fs.readFileSync(path.join(dataDir, "triage-sessions.json"), "utf8")) as {
+        sessions: Record<string, { directory: string; createdBy: string }>
+      }
+
     try {
       writeAccessConfig([])
       const promptRes = await fetch(`${base}/api/kilo/session/${sesAlice}/prompt_async`, {
@@ -545,11 +584,104 @@ describe("member RBAC, triage lock, file boundary, and SSE filtering", () => {
 
       const msgRes = await fetch(`${base}/api/kilo/session/${sesAlice}/message`, { headers: aliceHeaders })
       expect(msgRes.status).toBe(403)
+
+      const delRevokedRes = await fetch(`${base}/api/kilo/session/${sesAlice}`, {
+        method: "DELETE",
+        headers: aliceHeaders,
+      })
+      expect(delRevokedRes.status).toBe(403)
+      expect(readTriageStore().sessions[sesAlice]?.createdBy).toBe(ALICE)
     } finally {
       writeAccessConfig([PROJECT_A])
     }
+
+    // Transient upstream 500 on GET /session/:id must return 502 and keep the triage lock.
+    clearProxyCaches()
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      if (urlStr === `${mock.kiloUrl}/session/${sesAlice}` && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify({ error: "transient upstream error" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        })
+      }
+      return realFetch(input, init)
+    }) as typeof fetch
+    try {
+      const delErrRes = await fetch(`${base}/api/kilo/session/${sesAlice}`, {
+        method: "DELETE",
+        headers: aliceHeaders,
+      })
+      expect(delErrRes.status).toBe(502)
+      expect(readTriageStore().sessions[sesAlice]?.createdBy).toBe(ALICE)
+    } finally {
+      globalThis.fetch = realFetch
+    }
   })
+
+  it("terminates already-open member SSE streams on project revocation or user disable", async () => {
+    // 1. Project revocation closes open pinned stream without delivering post-revoke events.
+    const ac1 = new AbortController()
+    try {
+      const res1 = await fetch(`${base}/api/kilo/event?directory=${encodeURIComponent(PROJECT_A)}`, {
+        headers: { ...aliceHeaders, accept: "text/event-stream" },
+        signal: ac1.signal,
+      })
+      expect(res1.status).toBe(200)
+      const reader1 = res1.body!.getReader()
+      expect(await readUntil(reader1, "server.connected")).toBe(true)
+
+      writeAccessConfig([])
+      mock.emit("message.updated", { sessionID: sesAlice, info: { id: "msg_after_revoke", sessionID: sesAlice } }, PROJECT_A)
+      const tail1 = await readUntilStreamEnd(reader1)
+      expect(tail1.text).not.toContain("msg_after_revoke")
+      expect(tail1.ended).toBe(true)
+    } finally {
+      ac1.abort()
+      writeAccessConfig([PROJECT_A])
+    }
+
+    // 2. Disabling member in access.json closes open stream without delivering post-disable events.
+    const ac2 = new AbortController()
+    try {
+      const res2 = await fetch(`${base}/api/kilo/event?directory=${encodeURIComponent(PROJECT_A)}`, {
+        headers: { ...aliceHeaders, accept: "text/event-stream" },
+        signal: ac2.signal,
+      })
+      expect(res2.status).toBe(200)
+      const reader2 = res2.body!.getReader()
+      expect(await readUntil(reader2, "server.connected")).toBe(true)
+
+      writeAccessConfig([PROJECT_A], false)
+      mock.emit("message.updated", { sessionID: sesAlice, info: { id: "msg_after_disable", sessionID: sesAlice } }, PROJECT_A)
+      const tail2 = await readUntilStreamEnd(reader2)
+      expect(tail2.text).not.toContain("msg_after_disable")
+      expect(tail2.ended).toBe(true)
+    } finally {
+      ac2.abort()
+      writeAccessConfig([PROJECT_A], true)
+    }
+  }, 20_000)
 })
+
+async function readUntilStreamEnd(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  tries = 20,
+): Promise<{ text: string; ended: boolean }> {
+  const decoder = new TextDecoder()
+  let text = ""
+  for (let i = 0; i < tries; i++) {
+    const chunk = await Promise.race([
+      reader.read(),
+      new Promise<undefined>((r) => setTimeout(() => r(undefined), 500)),
+    ])
+    if (!chunk) return { text, ended: false }
+    if (chunk.done) return { text, ended: true }
+    if (chunk.value) text += decoder.decode(chunk.value)
+  }
+  return { text, ended: false }
+}
 
 async function readUntilText(
   reader: ReadableStreamDefaultReader<Uint8Array>,

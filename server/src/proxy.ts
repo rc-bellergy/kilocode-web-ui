@@ -1,4 +1,3 @@
-import path from "node:path"
 import { Readable } from "node:stream"
 import type { Request, Response } from "express"
 import {
@@ -9,6 +8,7 @@ import {
   normalizeProjectPath,
   registerTriageSession,
   removeTriageSession,
+  resolveEmailPrincipal,
   type Principal,
 } from "./access.js"
 import { kilo, type KiloTarget } from "./kilo.js"
@@ -90,14 +90,19 @@ export function clearProxyCaches(): void {
   questionSessions.clear()
 }
 
-export async function resolveSessionDirectory(
+type SessionDirectoryLookup =
+  | { status: "ok"; directory: string }
+  | { status: "not_found" }
+  | { status: "error" }
+
+async function lookupSessionDirectory(
   target: KiloTarget,
   sessionID: string,
   _env: NodeJS.ProcessEnv = process.env,
-): Promise<string | null> {
-  if (!sessionID) return null
+): Promise<SessionDirectoryLookup> {
+  if (!sessionID) return { status: "not_found" }
   const cached = sessionDirectories.get(sessionID)
-  if (cached) return cached
+  if (cached) return { status: "ok", directory: cached }
 
   try {
     const auth = target.authHeader()
@@ -105,16 +110,26 @@ export async function resolveSessionDirectory(
       headers: auth ? { authorization: auth } : {},
       signal: AbortSignal.timeout(MERGE_TIMEOUT_MS),
     })
-    if (!upstream.ok) return null
+    if (upstream.status === 404) return { status: "not_found" }
+    if (!upstream.ok) return { status: "error" }
     const data: unknown = await upstream.json()
-    if (!isRecord(data) || typeof data.directory !== "string") return null
+    if (!isRecord(data) || typeof data.directory !== "string") return { status: "error" }
     const normalized = normalizeProjectPath(data.directory)
-    if (!normalized) return null
+    if (!normalized) return { status: "error" }
     cacheSessionDirectory(sessionID, normalized)
-    return normalized
+    return { status: "ok", directory: normalized }
   } catch {
-    return null
+    return { status: "error" }
   }
+}
+
+export async function resolveSessionDirectory(
+  target: KiloTarget,
+  sessionID: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string | null> {
+  const result = await lookupSessionDirectory(target, sessionID, env)
+  return result.status === "ok" ? result.directory : null
 }
 
 export function proxyHandler(req: Request, res: Response): void {
@@ -138,6 +153,7 @@ export function proxyHandler(req: Request, res: Response): void {
       return
     }
     let upstreamUrl = req.url
+    let pinnedDirectory: string | null = null
     if (principal.role === "member") {
       const dirParam = singleQueryParam(parsedUrl, "directory")
       if (dirParam.multiple || (dirParam.present && !isProjectAllowed(principal, dirParam.value))) {
@@ -145,10 +161,11 @@ export function proxyHandler(req: Request, res: Response): void {
         return
       }
       if (dirParam.present && dirParam.value !== null) {
-        upstreamUrl = withQueryParams(parsedUrl, { directory: normalizeProjectPath(dirParam.value) })
+        pinnedDirectory = normalizeProjectPath(dirParam.value)
+        upstreamUrl = withQueryParams(parsedUrl, { directory: pinnedDirectory })
       }
     }
-    void pipeSse(req, res, principal, upstreamUrl)
+    void pipeSse(req, res, principal, upstreamUrl, pinnedDirectory)
     return
   }
 
@@ -287,7 +304,7 @@ export function proxyHandler(req: Request, res: Response): void {
       res.status(400).json({ error: "invalid question id" })
       return
     }
-    void handleQuestionAction(req, res, targets, questionID, principal)
+    void handleQuestionAction(req, res, targets, questionID, principal, parsedUrl)
     return
   }
 
@@ -395,21 +412,31 @@ function parseJsonBody(req: Request): Record<string, unknown> | null {
   return null
 }
 
+type OwnedTriageCheck =
+  | { ok: true; directory: string }
+  | { ok: false; reason: "forbidden" | "not_found" | "error" }
+
 async function isOwnedTriageSession(
   principal: Principal,
   sessionID: string,
   target: KiloTarget,
-): Promise<{ ok: true; directory: string } | { ok: false; notFound: boolean }> {
+): Promise<OwnedTriageCheck> {
   const record = getTriageSession(sessionID)
-  if (!record || !principal.email || record.createdBy !== principal.email.trim().toLowerCase()) {
-    return { ok: false, notFound: false }
+  if (
+    !record ||
+    !principal.email ||
+    record.createdBy !== principal.email.trim().toLowerCase() ||
+    !isProjectAllowed(principal, record.directory)
+  ) {
+    return { ok: false, reason: "forbidden" }
   }
-  const actualDir = await resolveSessionDirectory(target, sessionID)
-  if (actualDir === null) return { ok: false, notFound: true }
-  if (!computeSessionAccess(principal, sessionID, actualDir).canOperate) {
-    return { ok: false, notFound: false }
+  const lookup = await lookupSessionDirectory(target, sessionID)
+  if (lookup.status === "not_found") return { ok: false, reason: "not_found" }
+  if (lookup.status === "error") return { ok: false, reason: "error" }
+  if (!computeSessionAccess(principal, sessionID, lookup.directory).canOperate) {
+    return { ok: false, reason: "forbidden" }
   }
-  return { ok: true, directory: actualDir }
+  return { ok: true, directory: lookup.directory }
 }
 
 function cleanupTriageSession(sessionID: string): void {
@@ -613,18 +640,22 @@ async function handleGetSession(
 ) {
   let upstreamUrl = withQueryParams(parsedUrl, {}, `/session/${encodeURIComponent(sessionID)}`)
   if (principal.role === "member") {
-    const actualDir = await resolveSessionDirectory(target, sessionID)
-    if (actualDir === null) {
+    const lookup = await lookupSessionDirectory(target, sessionID)
+    if (lookup.status === "not_found") {
       res.status(404).json({ error: "session not found" })
       return
     }
-    if (!isProjectAllowed(principal, actualDir)) {
+    if (lookup.status === "error") {
+      res.status(502).json({ error: "failed to verify session directory" })
+      return
+    }
+    if (!isProjectAllowed(principal, lookup.directory)) {
       res.status(403).json({ error: "Forbidden" })
       return
     }
     upstreamUrl = withQueryParams(
       parsedUrl,
-      { directory: parsedUrl.searchParams.has("directory") ? actualDir : null },
+      { directory: parsedUrl.searchParams.has("directory") ? lookup.directory : null },
       `/session/${encodeURIComponent(sessionID)}`,
     )
   }
@@ -666,18 +697,22 @@ async function handleSessionMessages(
     return
   }
 
-  const actualDir = await resolveSessionDirectory(target, sessionID)
-  if (actualDir === null) {
+  const lookup = await lookupSessionDirectory(target, sessionID)
+  if (lookup.status === "not_found") {
     res.status(404).json({ error: "session not found" })
     return
   }
-  if (!isProjectAllowed(principal, actualDir)) {
+  if (lookup.status === "error") {
+    res.status(502).json({ error: "failed to verify session directory" })
+    return
+  }
+  if (!isProjectAllowed(principal, lookup.directory)) {
     res.status(403).json({ error: "Forbidden" })
     return
   }
   const upstreamUrl = withQueryParams(
     parsedUrl,
-    { directory: parsedUrl.searchParams.has("directory") ? actualDir : null },
+    { directory: parsedUrl.searchParams.has("directory") ? lookup.directory : null },
     `/session/${encodeURIComponent(sessionID)}/message`,
   )
   await proxyRequest(target, req, res, { url: upstreamUrl })
@@ -694,7 +729,8 @@ async function handlePromptAsync(
   if (principal.role === "member") {
     const owned = await isOwnedTriageSession(principal, sessionID, target)
     if (!owned.ok) {
-      if (owned.notFound) res.status(404).json({ error: "session not found" })
+      if (owned.reason === "not_found") res.status(404).json({ error: "session not found" })
+      else if (owned.reason === "error") res.status(502).json({ error: "failed to verify session directory" })
       else res.status(403).json({ error: "Forbidden" })
       return
     }
@@ -758,7 +794,8 @@ async function handleAbortSession(
 
   const owned = await isOwnedTriageSession(principal, sessionID, target)
   if (!owned.ok) {
-    if (owned.notFound) res.status(404).json({ error: "session not found" })
+    if (owned.reason === "not_found") res.status(404).json({ error: "session not found" })
+    else if (owned.reason === "error") res.status(502).json({ error: "failed to verify session directory" })
     else res.status(403).json({ error: "Forbidden" })
     return
   }
@@ -782,9 +819,11 @@ async function handleDeleteSession(
   if (principal.role === "member") {
     const owned = await isOwnedTriageSession(principal, sessionID, target)
     if (!owned.ok) {
-      if (owned.notFound) {
+      if (owned.reason === "not_found") {
         cleanupTriageSession(sessionID)
         res.status(404).json({ error: "session not found" })
+      } else if (owned.reason === "error") {
+        res.status(502).json({ error: "failed to verify session directory" })
       } else {
         res.status(403).json({ error: "Forbidden" })
       }
@@ -839,13 +878,12 @@ async function handleFileContent(
   }
 
   const normalizedDir = normalizeProjectPath(dirParam.value)
-  const resolvedPath = path.resolve(normalizedDir, pathParam.value)
-  if (!isPathInsideProject(normalizedDir, resolvedPath)) {
+  if (!isPathInsideProject(normalizedDir, pathParam.value)) {
     res.status(403).json({ error: "Forbidden" })
     return
   }
 
-  const upstreamUrl = withQueryParams(parsedUrl, { directory: normalizedDir, path: resolvedPath })
+  const upstreamUrl = withQueryParams(parsedUrl, { directory: normalizedDir, path: pathParam.value })
   await proxyRequest(target, req, res, { url: upstreamUrl })
 }
 
@@ -1062,7 +1100,14 @@ async function handleQuestionAction(
   targets: KiloTarget[],
   questionID: string,
   principal: Principal,
+  parsedUrl: URL,
 ) {
+  const dirCheck = checkOptionalMemberDirectory(principal, parsedUrl)
+  if (!dirCheck.ok) {
+    res.status(403).json({ error: "Forbidden" })
+    return
+  }
+
   if (principal.role === "member") {
     let sessionID = questionSessions.get(questionID)
     if (!sessionID) {
@@ -1075,15 +1120,22 @@ async function handleQuestionAction(
     }
     const owned = await isOwnedTriageSession(principal, sessionID, targets[0])
     if (!owned.ok) {
-      res.status(403).json({ error: "Forbidden" })
+      if (owned.reason === "error") res.status(502).json({ error: "failed to verify session directory" })
+      else res.status(403).json({ error: "Forbidden" })
       return
     }
   }
 
-  await routeRequestById(req, res, targets, questionID)
+  await routeRequestById(req, res, targets, questionID, { url: dirCheck.url })
 }
 
-async function routeRequestById(req: Request, res: Response, targets: KiloTarget[], requestID: string) {
+async function routeRequestById(
+  req: Request,
+  res: Response,
+  targets: KiloTarget[],
+  requestID: string,
+  options: SendUpstreamOptions = {},
+) {
   const mapped = requestSources.get(requestID)
   const head = targets.find((t) => t.key === mapped)
   const ordered = head ? [head, ...targets.filter((t) => t !== head)] : targets
@@ -1091,7 +1143,7 @@ async function routeRequestById(req: Request, res: Response, targets: KiloTarget
   let lastNotFound: { body: string; contentType: string } | null = null
   for (const target of ordered) {
     try {
-      const upstream = await sendUpstream(target, req)
+      const upstream = await sendUpstream(target, req, options)
       if (upstream.status === 404) {
         // Not on this process — remember the body in case no target has it.
         lastNotFound = {
@@ -1240,7 +1292,13 @@ function extractSseSessionId(type: string, props: Record<string, unknown>, info:
   return null
 }
 
-async function pipeSse(req: Request, res: Response, principal: Principal, upstreamUrl: string) {
+async function pipeSse(
+  req: Request,
+  res: Response,
+  principal: Principal,
+  upstreamUrl: string,
+  pinnedDirectory: string | null,
+) {
   const dbg = debugLogger("sse")
   dbg(`request ${upstreamUrl}`)
 
@@ -1305,8 +1363,19 @@ async function pipeSse(req: Request, res: Response, principal: Principal, upstre
   const deliver = async (frame: string, sourceKey: string): Promise<void> => {
     if (stopped()) return
 
+    let effectivePrincipal = principal
+    if (principal.authMethod === "cf-access" && principal.email) {
+      const fresh = resolveEmailPrincipal(principal.email)
+      if (!fresh || (pinnedDirectory !== null && !isProjectAllowed(fresh, pinnedDirectory))) {
+        if (!stopped()) res.end()
+        finish()
+        return
+      }
+      effectivePrincipal = fresh
+    }
+
     if (!frame.startsWith("data:")) {
-      if (principal.role !== "member" || frame.startsWith(":")) {
+      if (effectivePrincipal.role !== "member" || frame.startsWith(":")) {
         writeFrame(`${frame}\n\n`)
       }
       return
@@ -1316,7 +1385,7 @@ async function pipeSse(req: Request, res: Response, principal: Principal, upstre
     try {
       parsed = JSON.parse(frame.slice(5).trimStart()) as { id?: unknown; type?: unknown; properties?: unknown }
     } catch {
-      if (principal.role !== "member") writeFrame(`${frame}\n\n`)
+      if (effectivePrincipal.role !== "member") writeFrame(`${frame}\n\n`)
       return
     }
 
@@ -1336,7 +1405,7 @@ async function pipeSse(req: Request, res: Response, principal: Principal, upstre
     const ready = kilo.readyTargets()
     const sourceTarget = ready.find((t) => t.key === sourceKey) ?? ready[0]
 
-    if (principal.role === "admin") {
+    if (effectivePrincipal.role === "admin") {
       if (type.startsWith("permission.")) {
         const sid = typeof props.sessionID === "string" ? props.sessionID : null
         if (sid && getTriageSession(sid)) return
@@ -1353,7 +1422,7 @@ async function pipeSse(req: Request, res: Response, principal: Principal, upstre
             ...props,
             info: {
               ...info,
-              access: computeSessionAccess(principal, sid, dir),
+              access: computeSessionAccess(effectivePrincipal, sid, dir),
             },
           },
         }
@@ -1374,7 +1443,7 @@ async function pipeSse(req: Request, res: Response, principal: Principal, upstre
     if (type.startsWith("question.") || type.startsWith("question.v2.")) {
       const sid = typeof props.sessionID === "string" ? props.sessionID : null
       if (!sid || !sourceTarget) return
-      const owned = await isOwnedTriageSession(principal, sid, sourceTarget)
+      const owned = await isOwnedTriageSession(effectivePrincipal, sid, sourceTarget)
       if (!owned.ok) return
       writeFrame(`data: ${JSON.stringify(parsed)}\n\n`)
       return
@@ -1391,7 +1460,7 @@ async function pipeSse(req: Request, res: Response, principal: Principal, upstre
         actualDir = await resolveSessionDirectory(sourceTarget, sid)
       }
       if (type === "session.deleted") sessionDirectories.delete(sid)
-      if (!actualDir || !isProjectAllowed(principal, actualDir)) return
+      if (!actualDir || !isProjectAllowed(effectivePrincipal, actualDir)) return
       if ((type === "session.created" || type === "session.updated") && info) {
         const annotated = {
           ...parsed,
@@ -1399,7 +1468,7 @@ async function pipeSse(req: Request, res: Response, principal: Principal, upstre
             ...props,
             info: {
               ...info,
-              access: computeSessionAccess(principal, sid, actualDir),
+              access: computeSessionAccess(effectivePrincipal, sid, actualDir),
             },
           },
         }
