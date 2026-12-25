@@ -15,6 +15,7 @@
  */
 import http from "node:http"
 import crypto from "node:crypto"
+import path from "node:path"
 
 // ---------------------------------------------------------------- IDs
 
@@ -97,6 +98,7 @@ const AGENTS = [
   { name: "code", displayName: "Code", description: "Write code", mode: "primary", hidden: false, deprecated: false },
   { name: "ask", displayName: "Ask", description: "Answer questions", mode: "primary", hidden: false, deprecated: false },
   { name: "debug", displayName: "Debug", description: "Fix bugs", mode: "primary", hidden: false, deprecated: false },
+  { name: "triage", displayName: "Triage", description: "Read-only investigation", mode: "primary", hidden: false, deprecated: false },
   { name: "unit-test", displayName: null, description: "Subagent", mode: "subagent", hidden: false, deprecated: false },
 ]
 
@@ -812,7 +814,9 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
       if (url.pathname === "/file/content" && req.method === "GET") {
         const filePath = url.searchParams.get("path")
         if (!filePath) return json(res, 400, { error: "path required" })
-        const content = state.planFiles.get(filePath)
+        const lookupPath =
+          directory && !path.isAbsolute(filePath) ? path.resolve(directory, filePath) : filePath
+        const content = state.planFiles.get(lookupPath) ?? state.planFiles.get(filePath)
         if (content === undefined) return json(res, 404, { error: "file not found" })
         json(res, 200, { type: "text", content })
         return
@@ -826,9 +830,55 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
     })
   }
 
+  let controlPortActual = 0
+  let cfKeys: { privateKey: crypto.KeyObject; publicJwk: crypto.JsonWebKey } | null = null
+  function ensureCfKeys() {
+    if (!cfKeys) {
+      const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 })
+      const jwk = publicKey.export({ format: "jwk" })
+      cfKeys = {
+        privateKey,
+        publicJwk: { ...jwk, kid: "mock-cf-kid", alg: "RS256", use: "sig" },
+      }
+    }
+    return cfKeys
+  }
+
+  function signCfJwt(payload: {
+    email: string
+    expOffsetSec?: number
+    aud?: string | string[]
+  }): string {
+    const { privateKey } = ensureCfKeys()
+    const nowSec = Math.floor(Date.now() / 1000)
+    const expOffsetSec = typeof payload.expOffsetSec === "number" ? payload.expOffsetSec : 3600
+    const headerB64 = Buffer.from(
+      JSON.stringify({ alg: "RS256", typ: "JWT", kid: "mock-cf-kid" }),
+    ).toString("base64url")
+    const payloadB64 = Buffer.from(
+      JSON.stringify({
+        iss: `http://127.0.0.1:${controlPortActual}`,
+        aud: payload.aud ?? "mock-cf-aud",
+        sub: `mock-sub-${payload.email}`,
+        email: payload.email,
+        iat: nowSec,
+        exp: nowSec + expOffsetSec,
+      }),
+    ).toString("base64url")
+    const signingInput = `${headerB64}.${payloadB64}`
+    const sigB64 = crypto
+      .sign("RSA-SHA256", Buffer.from(signingInput, "utf8"), privateKey)
+      .toString("base64url")
+    return `${signingInput}.${sigB64}`
+  }
+
   function controlHandler(req: http.IncomingMessage, res: http.ServerResponse) {
     const url = new URL(req.url ?? "/", "http://mock")
     void (async () => {
+      if (req.method === "GET" && url.pathname === "/cdn-cgi/access/certs") {
+        json(res, 200, { keys: [ensureCfKeys().publicJwk] })
+        return
+      }
       if (req.method === "GET" && url.pathname === "/__control/state") {
         json(res, 200, {
           projects: state.projects,
@@ -1025,6 +1075,16 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
           json(res, 200, { ok: true })
           return
         }
+        case "/__control/sign-cf-jwt": {
+          const email = String(body.email ?? "")
+          const expOffsetSec = typeof body.expOffsetSec === "number" ? body.expOffsetSec : undefined
+          const aud =
+            typeof body.aud === "string" || Array.isArray(body.aud)
+              ? (body.aud as string | string[])
+              : undefined
+          json(res, 200, { token: signCfJwt({ email, expOffsetSec, aud }) })
+          return
+        }
         case "/__control/exit": {
           json(res, 200, { ok: true })
           setTimeout(() => process.exit(0), 50)
@@ -1047,6 +1107,7 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
       controlServer.listen(opts.controlPort ?? 0, "127.0.0.1", () => {
         const kiloPort = (kiloServer.address() as { port: number }).port
         const controlPort = (controlServer.address() as { port: number }).port
+        controlPortActual = controlPort
         resolve({
           kiloPort,
           controlPort,
