@@ -2,6 +2,7 @@ import "./env.js"
 import { createApp } from "./app.js"
 import { assertAuthConfig } from "./auth.js"
 import { kilo } from "./kilo.js"
+import { logTriageStartupWarning, startTriageGate, stopTriageGate } from "./triageGate.js"
 
 // Fail closed in production when KILO_WEB_PASSWORD is missing.
 assertAuthConfig()
@@ -26,9 +27,12 @@ server.on("error", (err: NodeJS.ErrnoException) => {
 
 // Start kilo (non-blocking): login page renders even while it warms up.
 void kilo.init()
+logTriageStartupWarning()
+startTriageGate()
 
 function shutdown() {
   console.log("shutting down…")
+  stopTriageGate()
   kilo.stop()
   server.close(() => process.exit(0))
   setTimeout(() => process.exit(0), 3_000).unref()
