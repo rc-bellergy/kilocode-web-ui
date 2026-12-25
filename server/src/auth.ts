@@ -1,6 +1,19 @@
 import crypto from "node:crypto"
 import type { NextFunction, Request, Response } from "express"
+import { resolveEmailPrincipal } from "./access.js"
+import type { Principal } from "./access.js"
+import { isCloudflareTunnelRequest, verifyCfAccessJwt } from "./cfAccess.js"
 import { kilo } from "./kilo.js"
+
+declare global {
+  namespace Express {
+    interface Request {
+      principal?: Principal
+      forbiddenEmail?: string
+      cfTunnelRequest?: boolean
+    }
+  }
+}
 
 const COOKIE_NAME = "kw_session"
 const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
@@ -211,8 +224,56 @@ export function resetLoginRateLimit(): void {
   globalBucket.windowStart = 0
 }
 
+function extractCfAccessJwt(req: Request): string {
+  const raw = req.headers["cf-access-jwt-assertion"]
+  if (typeof raw === "string") return raw.trim()
+  if (Array.isArray(raw) && raw.length === 1) return raw[0].trim()
+  return ""
+}
+
+export async function attachPrincipal(req: Request, _res: Response, next: NextFunction): Promise<void> {
+  const isTunnel = isCloudflareTunnelRequest(req.headers)
+  req.cfTunnelRequest = isTunnel
+
+  const cfJwt = extractCfAccessJwt(req)
+  if (cfJwt) {
+    const identity = await verifyCfAccessJwt(cfJwt)
+    if (identity) {
+      const principal = resolveEmailPrincipal(identity.email)
+      if (principal) {
+        req.principal = principal
+      } else {
+        req.forbiddenEmail = identity.email
+      }
+    }
+    next()
+    return
+  }
+
+  // Never fall back to local password cookies for Cloudflare tunnel traffic.
+  if (isTunnel) {
+    next()
+    return
+  }
+
+  if (verifyToken(req.cookies?.[COOKIE_NAME])) {
+    req.principal = {
+      authMethod: "password",
+      email: null,
+      role: "admin",
+      projects: "*",
+      agents: "*",
+    }
+  }
+  next()
+}
+
 export function authRoutes(app: import("express-serve-static-core").Router) {
   app.post("/login", (req: Request, res: Response) => {
+    if (req.cfTunnelRequest) {
+      res.status(403).json({ error: "Password login is disabled for Cloudflare Access requests" })
+      return
+    }
     const ip = clientKey(req)
     const ipBucket = ipBuckets.get(ip) ?? { failures: 0, windowStart: 0 }
     if (bucketHit(ipBucket) || bucketHit(globalBucket)) {
@@ -244,7 +305,26 @@ export function authRoutes(app: import("express-serve-static-core").Router) {
   })
 
   app.get("/session", (req: Request, res: Response) => {
-    res.json({ authenticated: verifyToken(req.cookies?.[COOKIE_NAME]) })
+    if (req.forbiddenEmail) {
+      res.status(403).json({ authenticated: false, forbiddenEmail: req.forbiddenEmail })
+      return
+    }
+    if (req.principal) {
+      res.json({
+        authenticated: true,
+        authMethod: req.principal.authMethod,
+        email: req.principal.email,
+        role: req.principal.role,
+        agents: req.principal.agents,
+        forbiddenEmail: null,
+      })
+      return
+    }
+    if (req.cfTunnelRequest) {
+      res.status(401).json({ authenticated: false, cfAccessRequired: true })
+      return
+    }
+    res.json({ authenticated: false })
   })
 }
 
@@ -288,17 +368,27 @@ export function requireSameOrigin(req: Request, res: Response, next: NextFunctio
   next()
 }
 
-/** Require a valid session for everything under /api (auth and health are handled before this). */
-export function requireAuth(req: Request, res: Response, next: NextFunction) {
+/** Require a valid principal for everything under /api (auth and health are handled before this). */
+export function requireAuth(req: Request, res: Response, next: NextFunction): void {
   if (req.path === "/auth/login" || req.path === "/health") return next()
-  if (verifyToken(req.cookies?.[COOKIE_NAME])) return next()
+  if (req.forbiddenEmail) {
+    res.status(403).json({ authenticated: false, forbiddenEmail: req.forbiddenEmail })
+    return
+  }
+  if (req.principal) return next()
   res.status(401).json({ error: "Not authenticated" })
 }
 
+/** Require an admin principal. */
+export function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  if (req.principal?.role === "admin") return next()
+  res.status(403).json({ error: "Admin access required" })
+}
+
 export function healthHandler(req: Request, res: Response) {
-  // Anonymous callers only learn whether kilo is ready (P1-2); internal URL
-  // and error details stay behind a session. Also re-kick a stalled attach.
-  if (!verifyToken(req.cookies?.[COOKIE_NAME])) {
+  // Anonymous and non-admin callers only learn whether kilo is ready (P1-2);
+  // internal URL and error details stay behind an admin principal. Also re-kick a stalled attach.
+  if (req.principal?.role !== "admin") {
     res.json({ kilo: { ready: kilo.status.ready } })
     return
   }
