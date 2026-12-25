@@ -1,10 +1,10 @@
 import path from "node:path"
 import {
   getProjectRules,
-  getTriageSession,
   hasConfiguredMembers,
   isPathInsideProject,
   listTriageSessionDirectories,
+  lookupTriageSession,
   normalizeProjectPath,
   type TriageSessionRecord,
 } from "./access.js"
@@ -58,6 +58,37 @@ const DEFAULT_SCRIPT_MAX_BYTES = 16_384
 const DEFAULT_ENRICH_TIMEOUT_MS = 3_000
 const EXTERNAL_DIR_READ_TOOLS = new Set(["read", "glob", "grep", "skill"])
 const RUNNER_PREFIXES = new Set(["env", "exec", "nohup", "command", "uv", "uvx"])
+const SHELL_LEADING_KEYWORDS = new Set(["then", "do", "else", "elif", "if", "while", "until", "time", "{", "!"])
+const DECLARATION_BUILTINS = new Set(["export", "declare", "local", "typeset", "readonly"])
+const DYNAMIC_VAR_MUTATORS = new Set([
+  "eval",
+  "source",
+  ".",
+  "read",
+  "printf",
+  "unset",
+  "mapfile",
+  "readarray",
+  "getopts",
+  "let",
+  "for",
+  "select",
+  "builtin",
+])
+const SHELL_BASENAMES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"])
+const UV_VALUE_FLAGS = new Set([
+  "--python",
+  "-p",
+  "--project",
+  "--directory",
+  "--with",
+  "--with-requirements",
+  "--from",
+  "-C",
+  "--env-file",
+])
+const UV_SHORT_VALUE_FLAGS = new Set(["-p", "-C"])
+const SHELL_VALUE_FLAGS = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file"])
 const PYTHON_BASENAME_RE = /^python(?:[23](?:\.\d+)?)?$/
 const SSH_VALUE_FLAGS = new Set([
   "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w",
@@ -457,30 +488,80 @@ function splitTopLevelSegments(command: string): string[] {
   return segments
 }
 
+interface ScriptCwdHint {
+  cwdOverride: string | null
+  dynamicCwd: boolean
+  cwdCommand: string | null
+}
+
 interface CollectedSegment {
   text: string
   embedded: boolean
+  cwdHint: ScriptCwdHint | null
 }
 
-/** Collect all top-level segments plus recursively extracted subshell/command-sub segments. */
+function mergeCwdHints(outer: ScriptCwdHint | null, inner: ScriptCwdHint | null): ScriptCwdHint | null {
+  if (!outer) return inner
+  if (!inner) return outer
+  return {
+    cwdOverride: inner.cwdOverride ?? outer.cwdOverride,
+    dynamicCwd: outer.dynamicCwd || inner.dynamicCwd,
+    cwdCommand: inner.cwdCommand ?? outer.cwdCommand,
+  }
+}
+
+/** Collect all top-level segments plus recursively extracted subshell/command-sub and shell -c segments. */
 function collectAllCommandSegments(
   text: string,
   depth = 0,
-): { segments: CollectedSegment[]; overflow: boolean } {
-  if (depth > MAX_PARSE_DEPTH) return { segments: [], overflow: true }
+  inheritedCwd: ScriptCwdHint | null = null,
+): { segments: CollectedSegment[]; overflow: boolean; unverifiableReason: string | null } {
+  if (depth > MAX_PARSE_DEPTH) return { segments: [], overflow: true, unverifiableReason: null }
   const segments: CollectedSegment[] = []
-  let overflow = false
   for (const segment of splitTopLevelSegments(text)) {
-    segments.push({ text: segment, embedded: depth > 0 })
+    const tokens = tokenize(segment)
+    const prefix = skipLeadingPrefixes(tokens)
+    if (prefix.unverifiableReason) {
+      return { segments, overflow: false, unverifiableReason: prefix.unverifiableReason }
+    }
+    const localCwd: ScriptCwdHint | null =
+      prefix.cwdOverride || prefix.dynamicCwd
+        ? { cwdOverride: prefix.cwdOverride, dynamicCwd: prefix.dynamicCwd, cwdCommand: null }
+        : null
+    const segmentCwd = mergeCwdHints(inheritedCwd, localCwd)
+    segments.push({ text: segment, embedded: depth > 0, cwdHint: segmentCwd })
+
     const embedded = extractEmbeddedSubcommands(segment)
-    if (embedded.overflow) return { segments, overflow: true }
+    if (embedded.overflow) return { segments, overflow: true, unverifiableReason: null }
     for (const sub of embedded.subcommands) {
-      const nested = collectAllCommandSegments(sub, depth + 1)
-      if (nested.overflow) return { segments, overflow: true }
+      const nested = collectAllCommandSegments(sub, depth + 1, segmentCwd)
+      if (nested.overflow || nested.unverifiableReason) {
+        return { segments, overflow: nested.overflow, unverifiableReason: nested.unverifiableReason }
+      }
       segments.push(...nested.segments)
     }
+
+    const ssh = extractSshRemoteCommandFromPrefix(tokens, prefix.index)
+    if (!ssh.isSsh) {
+      const shellCmd = extractShellDashC(tokens, prefix.index)
+      if (shellCmd.isShellDashC) {
+        if (shellCmd.unverifiableReason !== null) {
+          return { segments, overflow: false, unverifiableReason: shellCmd.unverifiableReason }
+        }
+        const innerCwd = mergeCwdHints(segmentCwd, {
+          cwdOverride: null,
+          dynamicCwd: false,
+          cwdCommand: shellCmd.command,
+        })
+        const nested = collectAllCommandSegments(shellCmd.command, depth + 1, innerCwd)
+        if (nested.overflow || nested.unverifiableReason) {
+          return { segments, overflow: nested.overflow, unverifiableReason: nested.unverifiableReason }
+        }
+        segments.push(...nested.segments)
+      }
+    }
   }
-  return { segments, overflow }
+  return { segments, overflow: false, unverifiableReason: null }
 }
 
 /** Shell-ish tokenizer respecting single/double quotes and backslash escapes. */
@@ -541,27 +622,302 @@ function tokenize(segment: string): string[] {
   return tokens
 }
 
-function skipLeadingWrappers(tokens: string[]): number {
+function parseAssignment(tok: string): { name: string; staticPyPath: string | null } | null {
+  const match = tok.match(/^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$/)
+  if (!match) return null
+  const [, name, plus, val] = match
+  const staticPyPath = !plus && val.endsWith(".py") && !/[$`]/.test(val) ? val : null
+  return { name, staticPyPath }
+}
+
+function consumeEnvFlags(
+  tokens: string[],
+  startIndex: number,
+): { nextIndex: number; unverifiableReason: string | null; cwdOverride: string | null; dynamicCwd: boolean } {
+  let i = startIndex
+  let cwdOverride: string | null = null
+  let dynamicCwd = false
+
+  while (i < tokens.length && tokens[i].startsWith("-") && tokens[i] !== "-") {
+    const tok = tokens[i]
+    if (tok === "--") {
+      i++
+      break
+    }
+    if (tok === "-S" || tok.startsWith("-S") || tok === "--split-string" || tok.startsWith("--split-string=")) {
+      return {
+        nextIndex: i,
+        unverifiableReason: "env -S/--split-string cannot be verified",
+        cwdOverride: null,
+        dynamicCwd: false,
+      }
+    }
+    if (tok === "-u" || tok === "--unset") {
+      i += 2
+      continue
+    }
+    if (tok.startsWith("--unset=") || (tok.startsWith("-u") && tok.length > 2)) {
+      i++
+      continue
+    }
+    if (tok === "-C" || tok === "--chdir") {
+      const dir = tokens[i + 1]
+      if (!dir || /[$`~]/.test(dir)) dynamicCwd = true
+      else cwdOverride = dir
+      i += 2
+      continue
+    }
+    if (tok.startsWith("--chdir=")) {
+      const dir = tok.slice("--chdir=".length)
+      if (!dir || /[$`~]/.test(dir)) dynamicCwd = true
+      else cwdOverride = dir
+      i++
+      continue
+    }
+    if (tok.startsWith("-C") && tok.length > 2) {
+      const dir = tok.slice(2)
+      if (/[$`~]/.test(dir)) dynamicCwd = true
+      else cwdOverride = dir
+      i++
+      continue
+    }
+    if (!tok.startsWith("--")) {
+      let handled = false
+      for (let k = 1; k < tok.length; k++) {
+        const flag = tok[k]
+        if (flag === "S") {
+          return {
+            nextIndex: i,
+            unverifiableReason: "env -S/--split-string cannot be verified",
+            cwdOverride: null,
+            dynamicCwd: false,
+          }
+        }
+        if (flag === "u") {
+          i += k + 1 < tok.length ? 1 : 2
+          handled = true
+          break
+        }
+        if (flag === "C") {
+          const rest = k + 1 < tok.length ? tok.slice(k + 1) : tokens[i + 1]
+          if (!rest || /[$`~]/.test(rest)) dynamicCwd = true
+          else cwdOverride = rest
+          i += k + 1 < tok.length ? 1 : 2
+          handled = true
+          break
+        }
+      }
+      if (handled) continue
+    }
+    if (tok === "--argv0") {
+      i += 2
+      continue
+    }
+    i++
+  }
+
+  return { nextIndex: i, unverifiableReason: null, cwdOverride, dynamicCwd }
+}
+
+function consumeUvFlags(
+  tokens: string[],
+  startIndex: number,
+  allowRunSubcommand: boolean,
+): { nextIndex: number; cwdOverride: string | null; dynamicCwd: boolean } {
+  let i = startIndex
+  let canConsumeRun = allowRunSubcommand
+  let cwdOverride: string | null = null
+  let dynamicCwd = false
+
+  while (i < tokens.length) {
+    const tok = tokens[i]
+    if (tok === "--") {
+      i++
+      break
+    }
+    if (tok.startsWith("-") && tok !== "-") {
+      if (tok === "--directory") {
+        const dir = tokens[i + 1]
+        if (!dir || /[$`~]/.test(dir)) dynamicCwd = true
+        else cwdOverride = dir
+        i += 2
+        continue
+      }
+      if (tok.startsWith("--directory=")) {
+        const dir = tok.slice("--directory=".length)
+        if (!dir || /[$`~]/.test(dir)) dynamicCwd = true
+        else cwdOverride = dir
+        i++
+        continue
+      }
+      if (tok.includes("=")) {
+        i++
+        continue
+      }
+      if (UV_VALUE_FLAGS.has(tok)) {
+        i += 2
+        continue
+      }
+      if (tok.length > 2 && UV_SHORT_VALUE_FLAGS.has(tok.slice(0, 2))) {
+        i++
+        continue
+      }
+      i++
+      continue
+    }
+    if (canConsumeRun && tok === "run") {
+      i++
+      canConsumeRun = false
+      continue
+    }
+    break
+  }
+
+  return { nextIndex: i, cwdOverride, dynamicCwd }
+}
+
+interface LeadingPrefixResult {
+  index: number
+  assignments: Array<{ name: string; staticPyPath: string | null }>
+  mayMutateVars: boolean
+  unverifiableReason: string | null
+  cwdOverride: string | null
+  dynamicCwd: boolean
+}
+
+function skipLeadingPrefixes(tokens: string[]): LeadingPrefixResult {
+  const assignments: Array<{ name: string; staticPyPath: string | null }> = []
+  let mayMutateVars = false
+  let cwdOverride: string | null = null
+  let dynamicCwd = false
+
   let i = 0
   while (i < tokens.length) {
     const tok = tokens[i]
-    if (RUNNER_PREFIXES.has(tok)) {
+    if (SHELL_LEADING_KEYWORDS.has(tok)) {
+      if (tok !== "time") mayMutateVars = true
       i++
-      if (tok === "uv" && tokens[i] === "run") i++
-      if (tok === "env") {
-        while (i < tokens.length && tokens[i].startsWith("-")) {
-          i += tokens[i] === "-u" ? 2 : 1
+      continue
+    }
+    const base = path.posix.basename(tok)
+    if (RUNNER_PREFIXES.has(base)) {
+      i++
+      if (base === "env") {
+        const res = consumeEnvFlags(tokens, i)
+        if (res.unverifiableReason) {
+          return {
+            index: res.nextIndex,
+            assignments,
+            mayMutateVars,
+            unverifiableReason: res.unverifiableReason,
+            cwdOverride,
+            dynamicCwd,
+          }
+        }
+        if (res.dynamicCwd) dynamicCwd = true
+        else if (res.cwdOverride) cwdOverride = res.cwdOverride
+        i = res.nextIndex
+      } else if (base === "uv" || base === "uvx") {
+        const res = consumeUvFlags(tokens, i, base === "uv")
+        if (res.dynamicCwd) dynamicCwd = true
+        else if (res.cwdOverride) cwdOverride = res.cwdOverride
+        i = res.nextIndex
+      } else if (base === "exec") {
+        while (i < tokens.length && tokens[i].startsWith("-") && tokens[i] !== "-") {
+          const flag = tokens[i]
+          if (flag === "--") {
+            i++
+            break
+          }
+          i += flag === "-a" ? 2 : 1
+        }
+      } else if (base === "command") {
+        while (i < tokens.length && tokens[i].startsWith("-") && tokens[i] !== "-") {
+          const flag = tokens[i]
+          if (flag === "--") {
+            i++
+            break
+          }
+          if (flag === "-p") {
+            i++
+            continue
+          }
+          break
         }
       }
       continue
     }
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+    if (DECLARATION_BUILTINS.has(tok)) {
+      mayMutateVars = true
+      i++
+      while (i < tokens.length) {
+        const arg = tokens[i]
+        if (arg === "--" || /^[-+][A-Za-z]+$/.test(arg)) {
+          i++
+          continue
+        }
+        const assign = parseAssignment(arg)
+        if (assign) assignments.push(assign)
+        i++
+      }
+      break
+    }
+    const assign = parseAssignment(tok)
+    if (assign) {
+      assignments.push(assign)
       i++
       continue
     }
     break
   }
-  return i
+
+  return { index: i, assignments, mayMutateVars, unverifiableReason: null, cwdOverride, dynamicCwd }
+}
+
+type ShellDashCResult =
+  | { isShellDashC: false }
+  | { isShellDashC: true; command: string; unverifiableReason: null }
+  | { isShellDashC: true; command: null; unverifiableReason: string }
+
+function extractShellDashC(tokens: string[], startIndex: number): ShellDashCResult {
+  const exe = tokens[startIndex]
+  if (!exe || !SHELL_BASENAMES.has(path.posix.basename(exe))) return { isShellDashC: false }
+  let i = startIndex + 1
+  let sawDashC = false
+  while (i < tokens.length) {
+    const tok = tokens[i]
+    if (tok === "--") {
+      i++
+      break
+    }
+    if (SHELL_VALUE_FLAGS.has(tok)) {
+      i += 2
+      continue
+    }
+    if (/^-[A-Za-z]*c[A-Za-z]*$/.test(tok)) {
+      sawDashC = true
+      i++
+      continue
+    }
+    if (tok.startsWith("-") && tok.length > 1) {
+      i++
+      continue
+    }
+    break
+  }
+  if (!sawDashC) return { isShellDashC: false }
+  const command = tokens[i]
+  if (typeof command !== "string" || !command.trim()) {
+    return { isShellDashC: true, command: null, unverifiableReason: "shell -c command string is missing" }
+  }
+  if (/[$`]/.test(command) || /\beval\b/.test(command)) {
+    return {
+      isShellDashC: true,
+      command: null,
+      unverifiableReason: "shell -c command contains dynamic expansion or eval",
+    }
+  }
+  return { isShellDashC: true, command, unverifiableReason: null }
 }
 
 function isPythonExecutable(token: string): boolean {
@@ -575,11 +931,33 @@ interface SegmentPythonInfo {
   assignments: Array<{ name: string; staticPyPath: string | null }>
   usesVarScript: string | null
   isInline: boolean
+  mayMutateVars: boolean
+  cwdHint: ScriptCwdHint | null
 }
 
-function inspectSegmentPython(segment: string): SegmentPythonInfo {
+function inspectSegmentPython(segment: string, inheritedCwd: ScriptCwdHint | null = null): SegmentPythonInfo {
   const tokens = tokenize(segment)
-  const assignments: Array<{ name: string; staticPyPath: string | null }> = []
+  if (tokens.length === 0) {
+    return {
+      isPythonCommand: false,
+      hasExecutable: false,
+      scriptPath: null,
+      assignments: [],
+      usesVarScript: null,
+      isInline: false,
+      mayMutateVars: false,
+      cwdHint: inheritedCwd,
+    }
+  }
+
+  const prefix = skipLeadingPrefixes(tokens)
+  const { assignments } = prefix
+  let { mayMutateVars } = prefix
+  const localCwd: ScriptCwdHint | null =
+    prefix.cwdOverride || prefix.dynamicCwd
+      ? { cwdOverride: prefix.cwdOverride, dynamicCwd: prefix.dynamicCwd, cwdCommand: null }
+      : null
+  const cwdHint = mergeCwdHints(inheritedCwd, localCwd)
   const empty: SegmentPythonInfo = {
     isPythonCommand: false,
     hasExecutable: false,
@@ -587,46 +965,27 @@ function inspectSegmentPython(segment: string): SegmentPythonInfo {
     assignments,
     usesVarScript: null,
     isInline: false,
-  }
-  if (tokens.length === 0) return empty
-
-  let i = 0
-  while (i < tokens.length) {
-    const tok = tokens[i]
-    if (RUNNER_PREFIXES.has(tok)) {
-      i++
-      if (tok === "uv" && tokens[i] === "run") i++
-      if (tok === "env") {
-        while (i < tokens.length && tokens[i].startsWith("-")) {
-          i += tokens[i] === "-u" ? 2 : 1
-        }
-      }
-      continue
-    }
-    const assignMatch = tok.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/)
-    if (assignMatch) {
-      const val = assignMatch[2]
-      const staticPyPath = val.endsWith(".py") && !/[$`]/.test(val) ? val : null
-      assignments.push({ name: assignMatch[1], staticPyPath })
-      i++
-      continue
-    }
-    break
+    mayMutateVars,
+    cwdHint,
   }
 
+  const i = prefix.index
   const exe = tokens[i]
   if (!exe) {
     return empty
+  }
+  if (DYNAMIC_VAR_MUTATORS.has(exe)) {
+    mayMutateVars = true
   }
   if (isPythonExecutable(exe)) {
     let j = i + 1
     while (j < tokens.length) {
       const arg = tokens[j]
       if (arg === "-c" || arg === "-") {
-        return { isPythonCommand: true, hasExecutable: true, scriptPath: null, assignments, usesVarScript: null, isInline: true }
+        return { isPythonCommand: true, hasExecutable: true, scriptPath: null, assignments, usesVarScript: null, isInline: true, mayMutateVars, cwdHint }
       }
       if (arg === "-m") {
-        return { isPythonCommand: true, hasExecutable: true, scriptPath: null, assignments, usesVarScript: null, isInline: false }
+        return { isPythonCommand: true, hasExecutable: true, scriptPath: null, assignments, usesVarScript: null, isInline: false, mayMutateVars, cwdHint }
       }
       if (arg === "-W" || arg === "-X") {
         j += 2
@@ -637,7 +996,7 @@ function inspectSegmentPython(segment: string): SegmentPythonInfo {
         continue
       }
       if (arg.endsWith(".py")) {
-        return { isPythonCommand: true, hasExecutable: true, scriptPath: arg, assignments, usesVarScript: null, isInline: false }
+        return { isPythonCommand: true, hasExecutable: true, scriptPath: arg, assignments, usesVarScript: null, isInline: false, mayMutateVars, cwdHint }
       }
       const varMatch = arg.match(/^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/)
       if (varMatch) {
@@ -648,22 +1007,26 @@ function inspectSegmentPython(segment: string): SegmentPythonInfo {
           assignments,
           usesVarScript: varMatch[1],
           isInline: false,
+          mayMutateVars,
+          cwdHint,
         }
       }
-      return { isPythonCommand: true, hasExecutable: true, scriptPath: null, assignments, usesVarScript: null, isInline: false }
+      return { isPythonCommand: true, hasExecutable: true, scriptPath: null, assignments, usesVarScript: null, isInline: false, mayMutateVars, cwdHint }
     }
-    return { isPythonCommand: true, hasExecutable: true, scriptPath: null, assignments, usesVarScript: null, isInline: false }
+    return { isPythonCommand: true, hasExecutable: true, scriptPath: null, assignments, usesVarScript: null, isInline: false, mayMutateVars, cwdHint }
   }
 
   if (exe.endsWith(".py")) {
-    return { ...empty, hasExecutable: true, scriptPath: exe }
+    return { ...empty, hasExecutable: true, scriptPath: exe, mayMutateVars }
   }
-  return { ...empty, hasExecutable: true }
+  return { ...empty, hasExecutable: true, mayMutateVars }
 }
 
-function extractSshRemoteCommand(segment: string): { isSsh: boolean; remoteCmd: string | null } {
-  const tokens = tokenize(segment)
-  let i = skipLeadingWrappers(tokens)
+function extractSshRemoteCommandFromPrefix(
+  tokens: string[],
+  startIndex: number,
+): { isSsh: boolean; remoteCmd: string | null } {
+  let i = startIndex
   const cmd = tokens[i]
   if (!cmd || path.posix.basename(cmd) !== "ssh") return { isSsh: false, remoteCmd: null }
   i++
@@ -691,20 +1054,25 @@ function extractSshRemoteCommand(segment: string): { isSsh: boolean; remoteCmd: 
   return { isSsh: true, remoteCmd: tokens.slice(i).join(" ") }
 }
 
+function extractSshRemoteCommand(segment: string): { isSsh: boolean; remoteCmd: string | null } {
+  const tokens = tokenize(segment)
+  const prefix = skipLeadingPrefixes(tokens)
+  return extractSshRemoteCommandFromPrefix(tokens, prefix.index)
+}
+
 function hasAnySshOrPythonInRemote(command: string, depth: number): boolean {
   if (depth > MAX_PARSE_DEPTH) return true
   const stripped = stripUnquotedHeredocs(command)
   if (stripped.unterminated || stripped.hasHeredoc) return true
   const collected = collectAllCommandSegments(stripped.text, depth)
-  if (collected.overflow) return true
+  if (collected.overflow || collected.unverifiableReason) return true
   for (const segment of collected.segments) {
     const ssh = extractSshRemoteCommand(segment.text)
     if (ssh.isSsh) {
-      if (stripped.hasHeredoc) return true
       if (ssh.remoteCmd && hasAnySshOrPythonInRemote(ssh.remoteCmd, depth + 1)) return true
       continue
     }
-    const info = inspectSegmentPython(segment.text)
+    const info = inspectSegmentPython(segment.text, segment.cwdHint)
     if (
       info.isPythonCommand ||
       info.scriptPath !== null ||
@@ -721,6 +1089,7 @@ interface CommandAnalysis {
   unverifiableReason: string | null
   remotePython: boolean
   scriptPaths: string[]
+  scriptCwdHint: ScriptCwdHint | null
   hasInlinePython: boolean
   hasUnverifiableLocalPython: boolean
 }
@@ -732,17 +1101,19 @@ function analyzeTriageCommand(command: string): CommandAnalysis {
       unverifiableReason: "unterminated or unparseable heredoc cannot be verified",
       remotePython: false,
       scriptPaths: [],
+      scriptCwdHint: null,
       hasInlinePython: false,
       hasUnverifiableLocalPython: false,
     }
   }
 
   const collected = collectAllCommandSegments(stripped.text)
-  if (collected.overflow) {
+  if (collected.overflow || collected.unverifiableReason) {
     return {
-      unverifiableReason: "nested or unclosed subshell syntax cannot be verified",
+      unverifiableReason: collected.unverifiableReason ?? "nested or unclosed subshell syntax cannot be verified",
       remotePython: false,
       scriptPaths: [],
+      scriptCwdHint: null,
       hasInlinePython: false,
       hasUnverifiableLocalPython: false,
     }
@@ -755,17 +1126,20 @@ function analyzeTriageCommand(command: string): CommandAnalysis {
         unverifiableReason: "unclosed command substitution in unquoted heredoc cannot be verified",
         remotePython: false,
         scriptPaths: [],
+        scriptCwdHint: null,
         hasInlinePython: false,
         hasUnverifiableLocalPython: false,
       }
     }
     for (const sub of subs.subcommands) {
       const nested = collectAllCommandSegments(sub, 1)
-      if (nested.overflow) {
+      if (nested.overflow || nested.unverifiableReason) {
         return {
-          unverifiableReason: "nested or unclosed subshell syntax in heredoc cannot be verified",
+          unverifiableReason:
+            nested.unverifiableReason ?? "nested or unclosed subshell syntax in heredoc cannot be verified",
           remotePython: false,
           scriptPaths: [],
+          scriptCwdHint: null,
           hasInlinePython: false,
           hasUnverifiableLocalPython: false,
         }
@@ -775,12 +1149,15 @@ function analyzeTriageCommand(command: string): CommandAnalysis {
   }
 
   const scriptSet = new Set<string>()
+  const scriptCwdHints = new Map<string, ScriptCwdHint | null>()
   const assignmentCounts = new Map<string, number>()
   const embeddedAssigned = new Set<string>()
+  let hasDynamicVarMutator = false
   const analyzedSegments = collected.segments.map((segment) => {
     const ssh = extractSshRemoteCommand(segment.text)
-    const info = ssh.isSsh ? null : inspectSegmentPython(segment.text)
+    const info = ssh.isSsh ? null : inspectSegmentPython(segment.text, segment.cwdHint)
     if (info) {
+      if (info.mayMutateVars) hasDynamicVarMutator = true
       for (const assignment of info.assignments) {
         assignmentCounts.set(assignment.name, (assignmentCounts.get(assignment.name) ?? 0) + 1)
         if (segment.embedded) embeddedAssigned.add(assignment.name)
@@ -828,22 +1205,35 @@ function analyzeTriageCommand(command: string): CommandAnalysis {
     }
     if (info.scriptPath) {
       scriptSet.add(info.scriptPath)
+      scriptCwdHints.set(info.scriptPath, info.cwdHint)
     } else if (info.isInline) {
       hasInline = true
     } else if (info.usesVarScript) {
-      const bound = effectiveBindings.get(info.usesVarScript) ?? null
-      if (bound) scriptSet.add(bound)
-      else hasUnverifiableLocalPython = true
+      if (hasDynamicVarMutator) {
+        hasUnverifiableLocalPython = true
+      } else {
+        const bound = effectiveBindings.get(info.usesVarScript) ?? null
+        if (bound) {
+          scriptSet.add(bound)
+          scriptCwdHints.set(bound, info.cwdHint)
+        } else {
+          hasUnverifiableLocalPython = true
+        }
+      }
     } else if (info.isPythonCommand) {
       hasUnverifiableLocalPython = true
     }
   }
 
+  const scriptPaths = Array.from(scriptSet)
+  const scriptCwdHint = scriptPaths.length === 1 ? (scriptCwdHints.get(scriptPaths[0]) ?? null) : null
+
   if (stripped.hasHeredoc && hasSsh) {
     return {
       unverifiableReason: "command combining heredoc with ssh cannot be verified",
       remotePython: true,
-      scriptPaths: Array.from(scriptSet),
+      scriptPaths,
+      scriptCwdHint,
       hasInlinePython: hasInline,
       hasUnverifiableLocalPython,
     }
@@ -852,7 +1242,8 @@ function analyzeTriageCommand(command: string): CommandAnalysis {
   return {
     unverifiableReason: null,
     remotePython,
-    scriptPaths: Array.from(scriptSet),
+    scriptPaths,
+    scriptCwdHint,
     hasInlinePython: hasInline,
     hasUnverifiableLocalPython,
   }
@@ -1051,6 +1442,7 @@ async function evaluateLocalScript(
   rawCommand: string,
   redactedCommand: string,
   scriptPath: string,
+  scriptCwdHint: ScriptCwdHint | null,
   env: NodeJS.ProcessEnv,
   explicitTarget?: KiloTarget,
 ): Promise<TriageGateDecision> {
@@ -1065,8 +1457,8 @@ async function evaluateLocalScript(
   }
 
   const projectRoot = normalizeProjectPath(triageRecord.directory)
-  const effectiveCwd = resolveCommandCwd(rawCommand, projectRoot)
-  if (!effectiveCwd) {
+  let effectiveCwd = resolveCommandCwd(rawCommand, projectRoot)
+  if (!effectiveCwd || scriptCwdHint?.dynamicCwd) {
     return recordAndReturn(
       request,
       triageRecord,
@@ -1074,6 +1466,23 @@ async function evaluateLocalScript(
       { command: redactedCommand, enriched: false, scriptPath },
       env,
     )
+  }
+  if (scriptCwdHint?.cwdOverride) {
+    effectiveCwd = path.posix.isAbsolute(scriptCwdHint.cwdOverride)
+      ? path.posix.normalize(scriptCwdHint.cwdOverride)
+      : path.posix.resolve(effectiveCwd, scriptCwdHint.cwdOverride)
+  }
+  if (scriptCwdHint?.cwdCommand) {
+    effectiveCwd = resolveCommandCwd(scriptCwdHint.cwdCommand, effectiveCwd)
+    if (!effectiveCwd) {
+      return recordAndReturn(
+        request,
+        triageRecord,
+        { decision: "reject", source: "triage-policy", error: "indeterminate working directory for script" },
+        { command: redactedCommand, enriched: false, scriptPath },
+        env,
+      )
+    }
   }
 
   const candidatePath = path.posix.isAbsolute(scriptPath)
@@ -1249,8 +1658,15 @@ export async function evaluateTriagePermission(
   env: NodeJS.ProcessEnv = process.env,
   target?: KiloTarget,
 ): Promise<TriageGateDecision> {
-  const triageRecord = getTriageSession(request.sessionID, env)
-  if (!triageRecord) return { decision: null }
+  const triageLookup = lookupTriageSession(request.sessionID, env)
+  if (triageLookup.status === "error") {
+    console.error(
+      `[triage-gate] ERROR: triage-sessions.json unreadable while evaluating permission ${request.id} for session ${request.sessionID}: ${triageLookup.error}`,
+    )
+    return { decision: null, error: triageLookup.error }
+  }
+  if (triageLookup.status === "not_found") return { decision: null }
+  const triageRecord = triageLookup.record
 
   if (request.permission === "read") {
     return recordAndReturn(
@@ -1387,7 +1803,16 @@ export async function evaluateTriagePermission(
     )
   }
   if (analysis.scriptPaths.length === 1) {
-    return evaluateLocalScript(request, triageRecord, rawCommand, redactedCommand, analysis.scriptPaths[0], env, target)
+    return evaluateLocalScript(
+      request,
+      triageRecord,
+      rawCommand,
+      redactedCommand,
+      analysis.scriptPaths[0],
+      analysis.scriptCwdHint,
+      env,
+      target,
+    )
   }
   if (analysis.hasInlinePython) {
     return evaluateInlinePython(request, triageRecord, redactedCommand, env)

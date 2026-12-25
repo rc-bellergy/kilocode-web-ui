@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import fs from "node:fs"
 import http from "node:http"
 import os from "node:os"
@@ -661,6 +661,54 @@ describe("member RBAC, triage lock, file boundary, and SSE filtering", () => {
     } finally {
       ac2.abort()
       writeAccessConfig([PROJECT_A], true)
+    }
+  }, 20_000)
+
+  it("fails closed when triage-sessions.json is corrupt on admin prompt_async, GET /permission, and admin SSE permission.*", async () => {
+    const registryPath = path.join(dataDir, "triage-sessions.json")
+    const originalRegistry = fs.readFileSync(registryPath, "utf8")
+    const permDev = await control("/__control/permission", { sessionID: sesDev, directory: PROJECT_A })
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+    const adminAc = new AbortController()
+    try {
+      fs.writeFileSync(registryPath, '{"sessions": {corrupt', "utf8")
+      resetAccessCaches()
+
+      const beforePrompts = mock.state.prompts.length
+      const promptRes = await fetch(`${base}/api/kilo/session/${sesAlice}/prompt_async`, {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ agent: "code", parts: [{ type: "text", text: "should fail closed" }] }),
+      })
+      expect(promptRes.status).toBe(500)
+      expect(await promptRes.json()).toEqual({ error: "Triage session registry unavailable" })
+      expect(mock.state.prompts).toHaveLength(beforePrompts)
+
+      const permsRes = await fetch(`${base}/api/kilo/permission`, { headers: { cookie } })
+      expect(permsRes.status).toBe(200)
+      const perms = (await permsRes.json()) as { id: string }[]
+      expect(perms.some((p) => p.id === permDev.id)).toBe(false)
+
+      const adminRes = await fetch(`${base}/api/kilo/event?directory=${encodeURIComponent(PROJECT_A)}`, {
+        headers: { cookie, accept: "text/event-stream" },
+        signal: adminAc.signal,
+      })
+      expect(adminRes.status).toBe(200)
+      const adminReader = adminRes.body!.getReader()
+      expect(await readUntil(adminReader, "server.connected")).toBe(true)
+
+      mock.emit("permission.asked", { id: "per_corrupt_sse", sessionID: sesAlice, permission: "bash" }, PROJECT_A)
+      mock.emit("message.updated", { sessionID: sesDev, info: { id: "msg_corrupt_sentinel", sessionID: sesDev } }, PROJECT_A)
+      const adminText = await readUntilText(adminReader, "msg_corrupt_sentinel")
+      expect(adminText).not.toContain("per_corrupt_sse")
+      expect(adminText).toContain("msg_corrupt_sentinel")
+
+      expect(errSpy).toHaveBeenCalled()
+    } finally {
+      adminAc.abort()
+      errSpy.mockRestore()
+      fs.writeFileSync(registryPath, originalRegistry, "utf8")
+      resetAccessCaches()
     }
   }, 20_000)
 })

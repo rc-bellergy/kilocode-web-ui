@@ -475,6 +475,21 @@ export function registerTriageSession(
   return { ...stored }
 }
 
+export type TriageSessionLookup =
+  | { status: "found"; record: TriageSessionRecord }
+  | { status: "not_found" }
+  | { status: "error"; error: string }
+
+export function lookupTriageSession(
+  sessionID: string,
+  env: NodeJS.ProcessEnv = process.env,
+): TriageSessionLookup {
+  const loaded = loadTriageSessions(env)
+  if (!loaded.ok) return { status: "error", error: loaded.error }
+  const record = loaded.sessions.get(sessionID)
+  return record ? { status: "found", record: { ...record } } : { status: "not_found" }
+}
+
 export function getTriageSession(
   sessionID: string,
   env: NodeJS.ProcessEnv = process.env,

@@ -5,6 +5,7 @@ import {
   getTriageSession,
   isPathInsideProject,
   isProjectAllowed,
+  lookupTriageSession,
   normalizeProjectPath,
   registerTriageSession,
   removeTriageSession,
@@ -761,8 +762,13 @@ async function handlePromptAsync(
   }
 
   // Permanent triage lock: even admins cannot switch a triage session off "triage".
-  const record = getTriageSession(sessionID)
-  if (record) {
+  const triageLookup = lookupTriageSession(sessionID)
+  if (triageLookup.status === "error") {
+    console.error(`[proxy] triage session registry unavailable for prompt_async on ${sessionID}: ${triageLookup.error}`)
+    res.status(500).json({ error: "Triage session registry unavailable" })
+    return
+  }
+  if (triageLookup.status === "found") {
     const parsed = parseJsonBody(req)
     if (parsed === null) {
       res.status(400).json({ error: "invalid JSON body" })
@@ -977,7 +983,18 @@ async function syncPendingLists(
       if (!isRecord(rawItem)) continue
       const id = typeof rawItem.id === "string" && rawItem.id ? rawItem.id : null
       const sessionID = typeof rawItem.sessionID === "string" && rawItem.sessionID ? rawItem.sessionID : null
-      const isTriagePermission = pathname === "/permission" && sessionID !== null && getTriageSession(sessionID) !== null
+      let isTriagePermission = false
+      if (pathname === "/permission" && sessionID !== null) {
+        const triageLookup = lookupTriageSession(sessionID)
+        if (triageLookup.status === "error") {
+          console.error(
+            `[proxy] suppressing permission ${id ?? "(unknown)"} for ${sessionID}: triage session registry unavailable (${triageLookup.error})`,
+          )
+          isTriagePermission = true
+        } else {
+          isTriagePermission = triageLookup.status === "found"
+        }
+      }
       if (id && !isTriagePermission) {
         requestSources.set(id, r.target.key)
         requestPaths.set(id, pathname)
@@ -1408,7 +1425,16 @@ async function pipeSse(
     if (effectivePrincipal.role === "admin") {
       if (type.startsWith("permission.")) {
         const sid = typeof props.sessionID === "string" ? props.sessionID : null
-        if (sid && getTriageSession(sid)) return
+        if (sid) {
+          const triageLookup = lookupTriageSession(sid)
+          if (triageLookup.status === "error") {
+            console.error(
+              `[proxy] suppressing admin SSE ${type} for ${sid}: triage session registry unavailable (${triageLookup.error})`,
+            )
+            return
+          }
+          if (triageLookup.status === "found") return
+        }
         writeFrame(`${frame}\n\n`)
         return
       }
