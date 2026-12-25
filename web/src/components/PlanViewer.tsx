@@ -12,6 +12,10 @@ import Markdown from "./Markdown"
  */
 export default function PlanViewer({ path, onClose }: { path: string; onClose: () => void }) {
   const directory = useStore((s) => s.directory)
+  const openSessionDirectory = useStore((s) =>
+    s.openSessionID ? s.sessions.find((x) => x.id === s.openSessionID)?.directory : undefined,
+  )
+  const targetDirectory = openSessionDirectory ?? directory
   const [content, setContent] = useState<FileContent | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -19,7 +23,7 @@ export default function PlanViewer({ path, onClose }: { path: string; onClose: (
     let alive = true
     setContent(null)
     setError(null)
-    api.get.fileContent(directory, path).then(
+    api.get.fileContent(targetDirectory, path).then(
       (file) => {
         if (alive) setContent(file)
       },
@@ -30,7 +34,7 @@ export default function PlanViewer({ path, onClose }: { path: string; onClose: (
     return () => {
       alive = false
     }
-  }, [directory, path])
+  }, [targetDirectory, path])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
