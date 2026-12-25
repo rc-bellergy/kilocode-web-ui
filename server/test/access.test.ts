@@ -10,6 +10,7 @@ import {
   isPathInsideProject,
   isProjectAllowed,
   listTriageSessionDirectories,
+  lookupTriageSession,
   normalizeProjectPath,
   registerTriageSession,
   removeTriageSession,
@@ -326,6 +327,8 @@ describe("triage session registry and computeSessionAccess", () => {
 
     expect(getTriageSession("ses_01abc", env)).toEqual(created)
     expect(getTriageSession("ses_missing", env)).toBeNull()
+    expect(lookupTriageSession("ses_01abc", env)).toEqual({ status: "found", record: created })
+    expect(lookupTriageSession("ses_missing", env)).toEqual({ status: "not_found" })
     expect(listTriageSessionDirectories(env)).toEqual(["/Users/x/project-a", "/Users/x/project-b"])
 
     expect(removeTriageSession("ses_01abc", env)).toBe(true)
@@ -454,6 +457,10 @@ describe("triage session registry and computeSessionAccess", () => {
     fs.writeFileSync(registryPath, malformedRaw, "utf8")
 
     expect(getTriageSession("ses_01abc", env)).toBeNull()
+    expect(lookupTriageSession("ses_01abc", env)).toMatchObject({
+      status: "error",
+      error: expect.stringMatching(/malformed triage-sessions\.json/),
+    })
     expect(listTriageSessionDirectories(env)).toEqual([])
     expect(computeSessionAccess(member, "ses_01abc", "/Users/x/project-a", env)).toEqual({
       triage: false,
@@ -478,6 +485,10 @@ describe("triage session registry and computeSessionAccess", () => {
     fs.utimesSync(registryPath, bumped, bumped)
 
     expect(getTriageSession("ses_01abc", env)).toBeNull()
+    expect(lookupTriageSession("ses_01abc", env)).toMatchObject({
+      status: "error",
+      error: expect.stringMatching(/malformed triage-sessions\.json/),
+    })
     expect(listTriageSessionDirectories(env)).toEqual([])
     expect(() =>
       registerTriageSession(
@@ -494,6 +505,10 @@ describe("triage session registry and computeSessionAccess", () => {
     fs.mkdirSync(registryPath)
 
     expect(getTriageSession("ses_01abc", env)).toBeNull()
+    expect(lookupTriageSession("ses_01abc", env)).toMatchObject({
+      status: "error",
+      error: expect.stringMatching(/could not read triage-sessions\.json/),
+    })
     expect(listTriageSessionDirectories(env)).toEqual([])
     expect(() =>
       registerTriageSession(

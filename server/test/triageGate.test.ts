@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import http from "node:http"
 import fs from "node:fs"
 import os from "node:os"
@@ -912,6 +912,107 @@ describe("evaluateTriagePermission", () => {
         metadata: { command: "SCRIPT=./scripts/diag.py; python3 $SCRIPT" },
       }),
     ).toMatchObject({ decision: "once", source: "gateway" })
+  })
+
+  it("blocks declaration builtins, compound keywords, dynamic variable mutators, wrapper bypasses, and shell -c", async () => {
+    const session = (await control("/__control/create-session", { directory: PROJECT_A })) as { id: string }
+    registerTriageSession(session.id, { directory: PROJECT_A, createdBy: TRIAGE_USER })
+
+    await control("/__control/plan-file", {
+      path: `${PROJECT_A}/scripts/diag.py`,
+      content: 'print("ok")\n',
+    })
+    await control("/__control/plan-file", {
+      path: `${PROJECT_A}/scripts/evil.py`,
+      content: 'cur.execute("DELETE FROM orders")\n',
+    })
+
+    // Finding 1: declaration builtins, compound keywords, and dynamic variable mutators fail closed.
+    for (const [id, cmd] of [
+      ["per_var_export", 'SCRIPT=./scripts/diag.py; export SCRIPT=./scripts/evil.py; python3 "$SCRIPT"'],
+      ["per_var_declare", 'SCRIPT=./scripts/diag.py; declare SCRIPT=./scripts/evil.py; python3 "$SCRIPT"'],
+      ["per_var_declare_flags", 'SCRIPT=./scripts/diag.py; declare -r -x SCRIPT=./scripts/evil.py; python3 "$SCRIPT"'],
+      ["per_var_local", 'SCRIPT=./scripts/diag.py; local SCRIPT=./scripts/evil.py; python3 "$SCRIPT"'],
+      ["per_var_typeset", 'SCRIPT=./scripts/diag.py; typeset SCRIPT=./scripts/evil.py; python3 "$SCRIPT"'],
+      ["per_var_readonly", 'SCRIPT=./scripts/diag.py; readonly SCRIPT=./scripts/evil.py; python3 "$SCRIPT"'],
+      ["per_var_if_then", 'SCRIPT=./scripts/diag.py; if true; then SCRIPT=./scripts/evil.py; fi; python3 "$SCRIPT"'],
+      ["per_var_brace", 'SCRIPT=./scripts/diag.py; { SCRIPT=./scripts/evil.py; }; python3 "$SCRIPT"'],
+      ["per_var_eval", 'SCRIPT=./scripts/diag.py; eval "SCRIPT=./scripts/evil.py"; python3 "$SCRIPT"'],
+      ["per_var_read", 'SCRIPT=./scripts/diag.py; read SCRIPT; python3 "$SCRIPT"'],
+      ["per_var_source", 'SCRIPT=./scripts/diag.py; source ./other.sh; python3 "$SCRIPT"'],
+      ["per_var_dot", 'SCRIPT=./scripts/diag.py; . ./other.sh; python3 "$SCRIPT"'],
+      ["per_var_printf", 'SCRIPT=./scripts/diag.py; printf -v SCRIPT evil.py; python3 "$SCRIPT"'],
+    ] as const) {
+      expect(
+        await evaluateTriagePermission({
+          id,
+          sessionID: session.id,
+          permission: "bash",
+          metadata: { command: cmd },
+        }),
+        id,
+      ).toMatchObject({ decision: "reject", source: "triage-policy" })
+    }
+
+    // Finding 2: wrapper flags, absolute wrapper paths, env -S/-C, and shell -c (local & ssh).
+    for (const [id, cmd] of [
+      ["per_wrap_uv_py", "uv run --python 3.12 ./scripts/evil.py"],
+      ["per_wrap_uvx_from", "uvx --from foo ./scripts/evil.py"],
+      ["per_wrap_env_abs", "/usr/bin/env python3 ./scripts/evil.py"],
+      ["per_wrap_env_c_inproj", `env -C ${PROJECT_A} python3 ./scripts/evil.py`],
+      ["per_wrap_bash_c_evil", 'bash -c "python3 ./scripts/evil.py"'],
+      ["per_wrap_sh_lc_evil", 'sh -lc "python3 ./scripts/evil.py"'],
+    ] as const) {
+      expect(
+        await evaluateTriagePermission({
+          id,
+          sessionID: session.id,
+          permission: "bash",
+          metadata: { command: cmd },
+        }),
+        id,
+      ).toMatchObject({ decision: "reject", source: "blocklist", blockedBy: "triage-sql-mutation" })
+    }
+
+    for (const [id, cmd] of [
+      ["per_wrap_env_c_outside", "env -C /tmp python3 ./scripts/evil.py"],
+      ["per_wrap_env_s", 'env -S "python3 ./scripts/evil.py"'],
+      ["per_wrap_bash_c_dyn", 'bash -c "$CMD"'],
+      ["per_wrap_bash_c_missing", "bash -c"],
+      ["per_wrap_bash_c_eval", 'bash -c \'eval "echo hi"\''],
+      ["per_wrap_bash_c_cd_outside", 'bash -c "cd /tmp && python3 ./scripts/evil.py"'],
+      ["per_wrap_ssh_bash_c", 'ssh prod "bash -c \'python3 /srv/app/diag.py\'"'],
+    ] as const) {
+      expect(
+        await evaluateTriagePermission({
+          id,
+          sessionID: session.id,
+          permission: "bash",
+          metadata: { command: cmd },
+        }),
+        id,
+      ).toMatchObject({ decision: "reject", source: "triage-policy" })
+    }
+  })
+
+  it("logs an error and returns decision: null without auto-rejecting when triage-sessions.json is corrupt", async () => {
+    const registryPath = path.join(dataDir, "triage-sessions.json")
+    fs.writeFileSync(registryPath, '{"sessions": {corrupt', "utf8")
+    resetAccessCaches()
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+    try {
+      const res = await evaluateTriagePermission({
+        id: "per_corrupt_gate",
+        sessionID: "ses_dev_unknown",
+        permission: "bash",
+        metadata: { command: "rm -rf /tmp/x" },
+      })
+      expect(res.decision).toBeNull()
+      expect(res.error).toMatch(/malformed triage-sessions\.json/)
+      expect(errSpy).toHaveBeenCalled()
+    } finally {
+      errSpy.mockRestore()
+    }
   })
 
   it("queries the originating KiloTarget for /file/content and session message lookup", async () => {

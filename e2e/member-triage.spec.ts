@@ -214,7 +214,8 @@ test.describe("Member dashboard, view-only session mode, and triage gate E2E", (
       const infoContinued = new Promise<void>((resolve) => {
         markInfoContinued = resolve
       })
-      await page.route(`**/api/kilo/session/${sesDev}`, async (route) => {
+      const isDevSessionRoute = (url: URL) => url.pathname === `/api/kilo/session/${sesDev}`
+      await page.route(isDevSessionRoute, async (route) => {
         await infoHold
         await route.continue()
         markInfoContinued()
@@ -232,7 +233,7 @@ test.describe("Member dashboard, view-only session mode, and triage gate E2E", (
 
       releaseInfo()
       await infoContinued
-      await page.unroute(`**/api/kilo/session/${sesDev}`)
+      await page.unroute(isDevSessionRoute)
 
       await expect(page.locator('header[data-sse-state="connected"]')).toBeVisible({ timeout: 15_000 })
       await expect(page.getByTestId("view-only-banner")).toHaveText("View-only · developer session")
