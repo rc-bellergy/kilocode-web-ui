@@ -3,7 +3,15 @@ import { fileURLToPath } from "node:url"
 import cookieParser from "cookie-parser"
 import express from "express"
 import type { Express } from "express"
-import { authRoutes, healthHandler, isSecureRequest, requireAuth, requireSameOrigin } from "./auth.js"
+import {
+  attachPrincipal,
+  authRoutes,
+  healthHandler,
+  isSecureRequest,
+  requireAdmin,
+  requireAuth,
+  requireSameOrigin,
+} from "./auth.js"
 import { favouritesRouter } from "./favourites.js"
 import { ipAllowlist, parseAllowlist } from "./ipAllowlist.js"
 import { jevRouter } from "./jev.js"
@@ -51,6 +59,7 @@ export function createApp(): Express {
     next()
   })
   app.use("/api", requireSameOrigin)
+  app.use("/api", attachPrincipal)
 
   // Health + auth (JSON bodies); everything else under /api needs a session.
   app.get("/api/health", healthHandler)
@@ -63,12 +72,12 @@ export function createApp(): Express {
   app.use("/api/favourites", express.json({ limit: "256kb" }), favouritesRouter)
 
   // kilo-web's own JSON storage (app settings incl. the jev analysis config);
-  // auth-gated, next to favourites and before the raw-proxy catch-all.
-  app.use("/api/settings", express.json({ limit: "256kb" }), settingsRouter)
+  // admin-only, next to favourites and before the raw-proxy catch-all.
+  app.use("/api/settings", requireAdmin, express.json({ limit: "256kb" }), settingsRouter)
 
-  // Jev risk classification for command permissions (JSON bodies, auth-gated,
+  // Jev risk classification for command permissions (JSON bodies, admin-only,
   // before the raw-proxy catch-all).
-  app.use("/api/jev", express.json({ limit: "64kb" }), jevRouter)
+  app.use("/api/jev", requireAdmin, express.json({ limit: "64kb" }), jevRouter)
 
   // Proxy to kilo serve. Raw body parser so any content type passes through untouched.
   app.use("/api/kilo", express.raw({ type: "*/*", limit: "25mb" }), proxyHandler)
