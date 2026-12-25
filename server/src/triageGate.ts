@@ -457,16 +457,21 @@ function splitTopLevelSegments(command: string): string[] {
   return segments
 }
 
+interface CollectedSegment {
+  text: string
+  embedded: boolean
+}
+
 /** Collect all top-level segments plus recursively extracted subshell/command-sub segments. */
 function collectAllCommandSegments(
   text: string,
   depth = 0,
-): { segments: string[]; overflow: boolean } {
+): { segments: CollectedSegment[]; overflow: boolean } {
   if (depth > MAX_PARSE_DEPTH) return { segments: [], overflow: true }
-  const segments: string[] = []
+  const segments: CollectedSegment[] = []
   let overflow = false
   for (const segment of splitTopLevelSegments(text)) {
-    segments.push(segment)
+    segments.push({ text: segment, embedded: depth > 0 })
     const embedded = extractEmbeddedSubcommands(segment)
     if (embedded.overflow) return { segments, overflow: true }
     for (const sub of embedded.subcommands) {
@@ -693,13 +698,13 @@ function hasAnySshOrPythonInRemote(command: string, depth: number): boolean {
   const collected = collectAllCommandSegments(stripped.text, depth)
   if (collected.overflow) return true
   for (const segment of collected.segments) {
-    const ssh = extractSshRemoteCommand(segment)
+    const ssh = extractSshRemoteCommand(segment.text)
     if (ssh.isSsh) {
       if (stripped.hasHeredoc) return true
       if (ssh.remoteCmd && hasAnySshOrPythonInRemote(ssh.remoteCmd, depth + 1)) return true
       continue
     }
-    const info = inspectSegmentPython(segment)
+    const info = inspectSegmentPython(segment.text)
     if (
       info.isPythonCommand ||
       info.scriptPath !== null ||
@@ -770,14 +775,30 @@ function analyzeTriageCommand(command: string): CommandAnalysis {
   }
 
   const scriptSet = new Set<string>()
+  const assignmentCounts = new Map<string, number>()
+  const embeddedAssigned = new Set<string>()
+  const analyzedSegments = collected.segments.map((segment) => {
+    const ssh = extractSshRemoteCommand(segment.text)
+    const info = ssh.isSsh ? null : inspectSegmentPython(segment.text)
+    if (info) {
+      for (const assignment of info.assignments) {
+        assignmentCounts.set(assignment.name, (assignmentCounts.get(assignment.name) ?? 0) + 1)
+        if (segment.embedded) embeddedAssigned.add(assignment.name)
+      }
+    }
+    return { segment, ssh, info }
+  })
+
+  const canBindStatically = (name: string, embedded: boolean): boolean =>
+    !embedded && !embeddedAssigned.has(name) && assignmentCounts.get(name) === 1
+
   const varBindings = new Map<string, string | null>()
   let hasSsh = false
   let remotePython = false
   let hasInline = false
   let hasUnverifiableLocalPython = false
 
-  for (const segment of collected.segments) {
-    const ssh = extractSshRemoteCommand(segment)
+  for (const { segment, ssh, info } of analyzedSegments) {
     if (ssh.isSsh) {
       hasSsh = true
       if (ssh.remoteCmd && hasAnySshOrPythonInRemote(ssh.remoteCmd, 1)) {
@@ -785,10 +806,13 @@ function analyzeTriageCommand(command: string): CommandAnalysis {
       }
       continue
     }
-    const info = inspectSegmentPython(segment)
+    if (!info) continue
     if (!info.hasExecutable) {
       for (const assignment of info.assignments) {
-        varBindings.set(assignment.name, assignment.staticPyPath)
+        varBindings.set(
+          assignment.name,
+          canBindStatically(assignment.name, segment.embedded) ? assignment.staticPyPath : null,
+        )
       }
       continue
     }
@@ -796,7 +820,10 @@ function analyzeTriageCommand(command: string): CommandAnalysis {
       info.assignments.length > 0 ? new Map(varBindings) : varBindings
     if (info.assignments.length > 0) {
       for (const assignment of info.assignments) {
-        effectiveBindings.set(assignment.name, assignment.staticPyPath)
+        effectiveBindings.set(
+          assignment.name,
+          canBindStatically(assignment.name, segment.embedded) ? assignment.staticPyPath : null,
+        )
       }
     }
     if (info.scriptPath) {

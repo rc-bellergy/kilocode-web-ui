@@ -886,6 +886,23 @@ describe("evaluateTriagePermission", () => {
       }),
     ).toMatchObject({ decision: "reject", source: "triage-policy" })
 
+    // Fix Round 3 — subshell, command-substitution, and conditional overwrites must fail closed.
+    for (const [id, cmd] of [
+      ["per_var_subshell_overwrite", "SCRIPT=./scripts/evil.py; (SCRIPT=./scripts/diag.py); python3 $SCRIPT"],
+      ["per_var_cmdsub_overwrite", "SCRIPT=./scripts/evil.py; echo $(SCRIPT=./scripts/diag.py); python3 $SCRIPT"],
+      ["per_var_cond_overwrite", "SCRIPT=./scripts/evil.py; false && SCRIPT=./scripts/diag.py; python3 $SCRIPT"],
+    ] as const) {
+      expect(
+        await evaluateTriagePermission({
+          id,
+          sessionID: session.id,
+          permission: "bash",
+          metadata: { command: cmd },
+        }),
+        id,
+      ).toMatchObject({ decision: "reject", source: "triage-policy" })
+    }
+
     // Valid static variable binding still resolves and inspects the bound script.
     expect(
       await evaluateTriagePermission({
