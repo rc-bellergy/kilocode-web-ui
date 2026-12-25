@@ -12,6 +12,7 @@ export const CONTROL_URL = `http://127.0.0.1:${MOCK_CONTROL_PORT}`
 export const BACKEND_URL = `http://127.0.0.1:${BACKEND_PORT}`
 
 const PID_DIR = path.join(os.tmpdir(), "kilo-e2e")
+export const E2E_DATA_DIR = path.join(PID_DIR, "data")
 const MOCK_PID_FILE = path.join(PID_DIR, "mock.pid")
 const BACKEND_PID_FILE = path.join(PID_DIR, "backend.pid")
 const ROOT = path.resolve(import.meta.dirname, "..")
@@ -111,10 +112,11 @@ export function mockState(): Promise<{
 
 export async function startBackend(): Promise<void> {
   fs.mkdirSync(PID_DIR, { recursive: true })
-  // kilo-web's own state (favourites, settings) lives outside the repo in tests.
-  const dataDir = path.join(PID_DIR, "data")
-  fs.rmSync(path.join(dataDir, "favourites.json"), { force: true })
-  fs.rmSync(path.join(dataDir, "settings.json"), { force: true })
+  // kilo-web's own state (favourites, settings, access) lives outside the repo in tests.
+  fs.rmSync(path.join(E2E_DATA_DIR, "favourites.json"), { force: true })
+  fs.rmSync(path.join(E2E_DATA_DIR, "settings.json"), { force: true })
+  fs.rmSync(path.join(E2E_DATA_DIR, "access.json"), { force: true })
+  fs.rmSync(path.join(E2E_DATA_DIR, "triage-sessions.json"), { force: true })
   const child = spawn(
     process.execPath,
     ["--import", "tsx", path.join(ROOT, "server/src/index.ts")],
@@ -127,7 +129,9 @@ export async function startBackend(): Promise<void> {
         HOST: "127.0.0.1",
         KILO_WEB_PASSWORD: "kilo",
         KILO_SERVER_URL: MOCK_KILO_URL,
-        KILO_WEB_DATA_DIR: dataDir,
+        KILO_WEB_DATA_DIR: E2E_DATA_DIR,
+        CF_ACCESS_TEAM_DOMAIN: CONTROL_URL,
+        CF_ACCESS_AUD: "kilo-e2e-aud",
         // server/src/env.ts loads the repo-root .env; neutralize the keys that
         // would otherwise make tests depend on this machine's private config
         // (e.g. COOKIE_SECURE=1 or an ALLOWED_IPS without loopback breaks e2e).
