@@ -438,6 +438,73 @@ describe("triage session registry and computeSessionAccess", () => {
     })
   })
 
+  it("refuses to overwrite malformed or unreadable triage-sessions.json while reads fail closed", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {})
+    const registryPath = path.join(dataDir, "triage-sessions.json")
+    const member = {
+      authMethod: "cf-access" as const,
+      email: "cs-alice@company.com",
+      role: "member" as const,
+      projects: ["/Users/x/project-a"],
+      agents: ["triage"],
+    }
+
+    // 1. Malformed JSON
+    const malformedRaw = '{"sessions": {"ses_01abc": {broken'
+    fs.writeFileSync(registryPath, malformedRaw, "utf8")
+
+    expect(getTriageSession("ses_01abc", env)).toBeNull()
+    expect(listTriageSessionDirectories(env)).toEqual([])
+    expect(computeSessionAccess(member, "ses_01abc", "/Users/x/project-a", env)).toEqual({
+      triage: false,
+      createdBy: null,
+      canOperate: false,
+    })
+    expect(() =>
+      registerTriageSession(
+        "ses_new",
+        { directory: "/Users/x/project-a", createdBy: "cs-alice@company.com" },
+        env,
+      ),
+    ).toThrow(/unreadable triage-sessions\.json/)
+    expect(() => removeTriageSession("ses_01abc", env)).toThrow(/unreadable triage-sessions\.json/)
+    expect(fs.readFileSync(registryPath, "utf8")).toBe(malformedRaw)
+    expect(warnSpy).toHaveBeenCalled()
+
+    // 2. Invalid schema (sessions is an array, not a plain object)
+    const invalidSchemaRaw = '{"sessions": []}\n'
+    fs.writeFileSync(registryPath, invalidSchemaRaw, "utf8")
+    const bumped = Date.now() / 1000 + 5
+    fs.utimesSync(registryPath, bumped, bumped)
+
+    expect(getTriageSession("ses_01abc", env)).toBeNull()
+    expect(listTriageSessionDirectories(env)).toEqual([])
+    expect(() =>
+      registerTriageSession(
+        "ses_new",
+        { directory: "/Users/x/project-a", createdBy: "cs-alice@company.com" },
+        env,
+      ),
+    ).toThrow(/unreadable triage-sessions\.json/)
+    expect(() => removeTriageSession("ses_01abc", env)).toThrow(/unreadable triage-sessions\.json/)
+    expect(fs.readFileSync(registryPath, "utf8")).toBe(invalidSchemaRaw)
+
+    // 3. Non-ENOENT I/O error (directory in place of registry file triggers EISDIR)
+    fs.unlinkSync(registryPath)
+    fs.mkdirSync(registryPath)
+
+    expect(getTriageSession("ses_01abc", env)).toBeNull()
+    expect(listTriageSessionDirectories(env)).toEqual([])
+    expect(() =>
+      registerTriageSession(
+        "ses_new",
+        { directory: "/Users/x/project-a", createdBy: "cs-alice@company.com" },
+        env,
+      ),
+    ).toThrow(/unreadable triage-sessions\.json/)
+    expect(() => removeTriageSession("ses_01abc", env)).toThrow(/unreadable triage-sessions\.json/)
+  })
+
   it("honors explicit env argument instead of process.env.KILO_WEB_DATA_DIR", () => {
     const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), "kilo-access-other-"))
     const prev = process.env.KILO_WEB_DATA_DIR

@@ -51,8 +51,12 @@ const DEFAULT_MEMBER_AGENT = "triage"
 // server/src or server/dist — both sit one level below the repo root.
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..")
 
+type TriageLoadResult =
+  | { ok: true; sessions: Map<string, TriageSessionRecord> }
+  | { ok: false; error: string }
+
 const accessCache = new Map<string, FileCacheEntry<ParsedAccessConfig>>()
-const triageCache = new Map<string, FileCacheEntry<Map<string, TriageSessionRecord>>>()
+const triageCache = new Map<string, FileCacheEntry<TriageLoadResult>>()
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -331,20 +335,20 @@ export function hasConfiguredMembers(env: NodeJS.ProcessEnv = process.env): bool
   return false
 }
 
-function parseTriageSessions(rawContent: string): Map<string, TriageSessionRecord> {
+function parseTriageSessions(rawContent: string): TriageLoadResult {
   const map = new Map<string, TriageSessionRecord>()
   let parsed: unknown
   try {
     parsed = JSON.parse(rawContent)
   } catch (err) {
-    console.warn(
-      `[access] malformed triage-sessions.json (${err instanceof Error ? err.message : err}); treating as empty`,
-    )
-    return map
+    const error = `malformed triage-sessions.json (${err instanceof Error ? err.message : err})`
+    console.warn(`[access] ${error}`)
+    return { ok: false, error }
   }
   if (!isRecord(parsed) || !isRecord(parsed.sessions)) {
-    console.warn("[access] malformed triage-sessions.json: sessions must be a JSON object; treating as empty")
-    return map
+    const error = "malformed triage-sessions.json: sessions must be a JSON object"
+    console.warn(`[access] ${error}`)
+    return { ok: false, error }
   }
   for (const [sessionID, rawEntry] of Object.entries(parsed.sessions)) {
     if (!sessionID || !isRecord(rawEntry)) {
@@ -368,24 +372,22 @@ function parseTriageSessions(rawContent: string): Map<string, TriageSessionRecor
     }
     map.set(sessionID, { directory, createdBy, createdAt: rawEntry.createdAt })
   }
-  return map
+  return { ok: true, sessions: map }
 }
 
-function loadTriageSessions(
-  env: NodeJS.ProcessEnv = process.env,
-): Map<string, TriageSessionRecord> {
+function loadTriageSessions(env: NodeJS.ProcessEnv = process.env): TriageLoadResult {
   const file = resolveDataFile("triage-sessions.json", env)
   let stat: fs.Stats
   try {
     stat = fs.statSync(file)
   } catch (err) {
     triageCache.delete(file)
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.warn(
-        `[access] could not stat triage-sessions.json (${err instanceof Error ? err.message : err}); treating as empty`,
-      )
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { ok: true, sessions: new Map() }
     }
-    return new Map()
+    const error = `could not stat triage-sessions.json (${err instanceof Error ? err.message : err})`
+    console.warn(`[access] ${error}`)
+    return { ok: false, error }
   }
 
   const cached = triageCache.get(file)
@@ -398,12 +400,12 @@ function loadTriageSessions(
     rawContent = fs.readFileSync(file, "utf8")
   } catch (err) {
     triageCache.delete(file)
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.warn(
-        `[access] could not read triage-sessions.json (${err instanceof Error ? err.message : err}); treating as empty`,
-      )
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { ok: true, sessions: new Map() }
     }
-    return new Map()
+    const error = `could not read triage-sessions.json (${err instanceof Error ? err.message : err})`
+    console.warn(`[access] ${error}`)
+    return { ok: false, error }
   }
 
   const parsed = parseTriageSessions(rawContent)
@@ -442,7 +444,7 @@ function writeTriageSessions(
   }
   try {
     const stat = fs.statSync(file)
-    triageCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, data: sessions })
+    triageCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, data: { ok: true, sessions } })
   } catch {
     triageCache.delete(file)
   }
@@ -458,12 +460,16 @@ export function registerTriageSession(
   if (!sessionID || !normalizedDirectory || !normalizedCreatedBy) {
     throw new Error("sessionID, directory, and createdBy must be non-empty")
   }
+  const loaded = loadTriageSessions(env)
+  if (!loaded.ok) {
+    throw new Error(`refusing to overwrite unreadable triage-sessions.json: ${loaded.error}`)
+  }
   const stored: TriageSessionRecord = {
     directory: normalizedDirectory,
     createdBy: normalizedCreatedBy,
     createdAt: record.createdAt ?? Date.now(),
   }
-  const next = new Map(loadTriageSessions(env))
+  const next = new Map(loaded.sessions)
   next.set(sessionID, stored)
   writeTriageSessions(next, env)
   return { ...stored }
@@ -473,7 +479,9 @@ export function getTriageSession(
   sessionID: string,
   env: NodeJS.ProcessEnv = process.env,
 ): TriageSessionRecord | null {
-  const record = loadTriageSessions(env).get(sessionID)
+  const loaded = loadTriageSessions(env)
+  if (!loaded.ok) return null
+  const record = loaded.sessions.get(sessionID)
   return record ? { ...record } : null
 }
 
@@ -481,17 +489,22 @@ export function removeTriageSession(
   sessionID: string,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  const current = loadTriageSessions(env)
-  if (!current.has(sessionID)) return false
-  const next = new Map(current)
+  const loaded = loadTriageSessions(env)
+  if (!loaded.ok) {
+    throw new Error(`refusing to modify unreadable triage-sessions.json: ${loaded.error}`)
+  }
+  if (!loaded.sessions.has(sessionID)) return false
+  const next = new Map(loaded.sessions)
   next.delete(sessionID)
   writeTriageSessions(next, env)
   return true
 }
 
 export function listTriageSessionDirectories(env: NodeJS.ProcessEnv = process.env): string[] {
+  const loaded = loadTriageSessions(env)
+  if (!loaded.ok) return []
   const seen = new Set<string>()
-  for (const record of loadTriageSessions(env).values()) {
+  for (const record of loaded.sessions.values()) {
     seen.add(record.directory)
   }
   return Array.from(seen)
