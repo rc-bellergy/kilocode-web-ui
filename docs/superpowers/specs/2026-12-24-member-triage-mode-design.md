@@ -1,7 +1,7 @@
 # Non-Developer Member Triage Mode Design
 
 Date: 2026-12-24
-Status: Draft (Pending Approval)
+Status: Approved
 
 ## 1. Intent and Why
 
