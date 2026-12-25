@@ -4,6 +4,8 @@ import { connectEvents, disconnectEvents } from "./lib/events"
 import { loadNotifyPrefs, systemNotify } from "./lib/notify"
 import type {
   Agent,
+  AuthPrincipal,
+  AuthSessionResponse,
   Favourite,
   Health,
   JevAnalysis,
@@ -32,6 +34,7 @@ interface AppState {
   booted: boolean
   health: Health | null
   sseConnected: boolean
+  auth: AuthPrincipal | null
 
   // project scope
   projects: Project[]
@@ -80,6 +83,7 @@ interface AppState {
   dismissedPermissions: Record<string, true>
 
   // actions
+  setAuth: (auth: AuthPrincipal | null) => void
   init: () => Promise<void>
   refreshHealth: () => Promise<void>
   refreshProjects: () => Promise<void>
@@ -293,6 +297,7 @@ export const useStore = create<AppState>((set, get) => ({
   booted: false,
   health: null,
   sseConnected: false,
+  auth: null,
   projects: [],
   directory: null,
   agents: [],
@@ -321,19 +326,28 @@ export const useStore = create<AppState>((set, get) => ({
   jevAnalysisSettings: null,
   dismissedPermissions: {},
 
+  setAuth(auth) {
+    set({ auth })
+  },
+
   async init() {
+    const isMember = get().auth?.role === "member"
     startBusyMessagePoll(set, get)
     await get().refreshHealth()
     await get().refreshProjects()
-    await Promise.all([
-      get().refreshSessions(),
-      get().refreshPermissions(),
-      get().refreshQuestions(),
-      get().refreshAgentsAndProviders(),
-      get().refreshFavourites(),
-      get().refreshJevStatus(),
-      get().refreshJevAnalysisSettings(),
-    ])
+    await Promise.all(
+      isMember
+        ? [get().refreshSessions(), get().refreshQuestions(), get().refreshAgentsAndProviders()]
+        : [
+            get().refreshSessions(),
+            get().refreshPermissions(),
+            get().refreshQuestions(),
+            get().refreshAgentsAndProviders(),
+            get().refreshFavourites(),
+            get().refreshJevStatus(),
+            get().refreshJevAnalysisSettings(),
+          ],
+    )
     get().setDirectory(get().directory)
     set({ booted: true })
   },
@@ -364,14 +378,15 @@ export const useStore = create<AppState>((set, get) => ({
       const byActivity = mergeProjects(projects, allSessions).sort(
         (a, b) => (b.time?.updated ?? 0) - (a.time?.updated ?? 0),
       )
-      const fallback = get().directory ?? byActivity[0]?.worktree ?? null
+      const currentDir = get().directory
+      const stillValid = currentDir !== null && byActivity.some((p) => p.worktree === currentDir)
+      const nextDir = stillValid ? currentDir : (byActivity[0]?.worktree ?? null)
       set({ projects: byActivity })
-      if (fallback !== get().directory) {
-        // Late-learned directory (kilo was not ready when the app booted):
-        // the event stream is still connected WITHOUT a directory and never
-        // receives project-scoped message events — re-point it. A plain
-        // set() would leave the stream scoped wrong until a manual reload.
-        get().setDirectory(fallback)
+      if (nextDir !== currentDir) {
+        // Late-learned or revoked directory: the event stream is connected
+        // to the wrong (or missing) scope — re-point it. A plain set() would
+        // leave the stream scoped wrong until a manual reload.
+        get().setDirectory(nextDir)
       }
     } catch (err) {
       if (!(err instanceof ApiError && err.status === 401)) get().showToast(errText(err))
@@ -379,9 +394,15 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   setDirectory(dir: string | null) {
+    const isMember = get().auth?.role === "member"
     set({ directory: dir })
+    if (isMember && dir === null) {
+      disconnectEvents()
+      set({ sessions: [], statuses: {}, questions: [], sseConnected: false })
+      return
+    }
     void get().refreshSessions()
-    void get().refreshPermissions()
+    if (!isMember) void get().refreshPermissions()
     void get().refreshQuestions()
     void get().refreshStatuses()
     // Per-worktree agents/models can differ; refetch on switch (P1-5).
@@ -402,10 +423,14 @@ export const useStore = create<AppState>((set, get) => ({
           sseErrorCount = 0
           void (async () => {
             try {
-              const res = await fetch("/api/auth/session")
-              const body = (await res.json()) as { authenticated?: boolean }
-              if (!body.authenticated && !window.location.pathname.startsWith("/login")) {
-                window.location.href = "/login"
+              const res = await fetch("/api/auth/session", { credentials: "same-origin" })
+              const body = (await res.json()) as AuthSessionResponse
+              if (!body.authenticated) {
+                if (body.forbiddenEmail || body.cfAccessRequired) {
+                  window.location.reload()
+                } else if (!window.location.pathname.startsWith("/login")) {
+                  window.location.href = "/login"
+                }
               }
             } catch {
               /* backend unreachable, not an auth problem */
@@ -418,7 +443,11 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   async refreshSessions() {
-    const { directory } = get()
+    const { directory, auth } = get()
+    if (auth?.role === "member" && !directory) {
+      set({ sessions: [] })
+      return
+    }
     try {
       const sessions = await api.get.sessions(directory)
       set({ sessions: sessions.sort((a, b) => b.time.updated - a.time.updated) })
@@ -515,9 +544,25 @@ export const useStore = create<AppState>((set, get) => ({
       ...(switching ? { composer: { agent: null, model: null } } : {}),
     })
     if (switching) saveStoredSelection({ agent: null, model: null })
+    // Ensure session metadata (including access) is available when opening a
+    // session URL directly before the list has loaded.
+    const { directory, sessions } = get()
+    const infoPromise = sessions.some((s) => s.id === id)
+      ? null
+      : api.get
+          .sessionInfo(directory, id)
+          .then((info) => {
+            set((s) => {
+              if (s.sessions.some((x) => x.id === info.id)) return {}
+              return { sessions: [info, ...s.sessions].sort((a, b) => b.time.updated - a.time.updated) }
+            })
+          })
+          .catch(() => {
+            /* message fetch below surfaces real errors */
+          })
     // P1-7: session defaults are NOT written into the composer; the effective
     // agent/model is computed at send/render time from the stored selection.
-    await refreshOpenMessages(set, get)
+    await Promise.all([infoPromise, refreshOpenMessages(set, get)])
     set({ messagesLoading: false })
   },
 
@@ -1038,12 +1083,13 @@ function startBusyMessagePoll(set: (partial: Partial<AppState>) => void, get: ()
 
 /** Refetch everything live after a (re)connect; includes the P0-3 projects refill. */
 function gapFill(set: (partial: Partial<AppState>) => void, get: () => AppState): void {
+  const isMember = get().auth?.role === "member"
   void get().refreshSessions()
   void get().refreshStatuses()
-  void get().refreshPermissions()
+  if (!isMember) void get().refreshPermissions()
   void get().refreshQuestions()
   void get().refreshAgentsAndProviders()
-  void get().refreshFavourites()
+  if (!isMember) void get().refreshFavourites()
   if (get().openSessionID) void refreshOpenMessages(set, get)
   // P0-3: projects missed while kilo was warming up never load —refetch
   // them; refreshProjects applies the directory fallback and re-points the

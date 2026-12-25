@@ -1,5 +1,7 @@
+import fs from "node:fs"
+import path from "node:path"
 import { expect, type Page } from "@playwright/test"
-import { BACKEND_URL, control } from "./mock-kilo-process"
+import { BACKEND_URL, E2E_DATA_DIR, control } from "./mock-kilo-process"
 
 export const PASSWORD = "kilo"
 export const PROJECT_A = "/tmp/kilo-e2e/project-a"
@@ -22,6 +24,24 @@ export async function login(page: Page): Promise<void> {
 
 export async function resetMock(): Promise<void> {
   await control("/__control/reset", {})
+}
+
+export function writeAccessConfig(cfg: Record<string, unknown>): void {
+  fs.mkdirSync(E2E_DATA_DIR, { recursive: true })
+  const file = path.join(E2E_DATA_DIR, "access.json")
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
+  fs.writeFileSync(tmp, `${JSON.stringify(cfg, null, 2)}\n`, "utf8")
+  fs.renameSync(tmp, file)
+}
+
+export function clearAccessConfig(): void {
+  fs.rmSync(path.join(E2E_DATA_DIR, "access.json"), { force: true })
+  fs.rmSync(path.join(E2E_DATA_DIR, "triage-sessions.json"), { force: true })
+}
+
+export async function signCfJwt(email: string, aud = "kilo-e2e-aud"): Promise<string> {
+  const res = await control<{ token: string }>("/__control/sign-cf-jwt", { email, aud })
+  return res.token
 }
 
 /** Replace the server-side favourites list through the REST API. */

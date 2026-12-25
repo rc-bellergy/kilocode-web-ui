@@ -48,7 +48,7 @@ function dir(directory: string | null | undefined): string {
 export const api = {
   get: {
     health: () => json<import("./types").Health>("/api/health"),
-    session: () => json<{ authenticated: boolean }>("/api/auth/session"),
+    session: () => json<import("./types").AuthSessionResponse>("/api/auth/session"),
     projects: () => json<import("./types").Project[]>("/api/kilo/project"),
     // Cross-project session listing (kilo experimental endpoint): every
     // non-archived session across ALL directories, newest first. This is the
@@ -56,6 +56,8 @@ export const api = {
     // "global" project and never appear in /project).
     allSessions: () => json<import("./types").SessionInfo[]>(`/api/kilo/experimental/session?limit=2000`),
     sessions: (d: string | null) => json<import("./types").SessionInfo[]>(`/api/kilo/session${dir(d)}`),
+    sessionInfo: (d: string | null, sessionID: string) =>
+      json<import("./types").SessionInfo>(`/api/kilo/session/${encodeURIComponent(sessionID)}${dir(d)}`),
     statuses: (d: string | null) =>
       json<Record<string, import("./types").SessionStatus>>(`/api/kilo/session/status${dir(d)}`),
     messages: (d: string | null, sessionID: string) =>

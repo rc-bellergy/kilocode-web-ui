@@ -16,6 +16,29 @@ export interface SessionTokens {
   cache: { read: number; write: number }
 }
 
+export interface SessionAccess {
+  triage: boolean
+  createdBy: string | null
+  canOperate: boolean
+}
+
+export interface AuthPrincipal {
+  authMethod: "cf-access" | "password"
+  email: string | null
+  role: "admin" | "member"
+  agents: string[] | "*"
+}
+
+export interface AuthSessionResponse {
+  authenticated: boolean
+  authMethod?: "cf-access" | "password" | null
+  email?: string | null
+  role?: "admin" | "member" | null
+  agents?: string[] | "*" | null
+  forbiddenEmail?: string | null
+  cfAccessRequired?: boolean
+}
+
 export interface SessionInfo {
   id: string
   slug: string
@@ -33,6 +56,7 @@ export interface SessionInfo {
   summary?: { additions: number; deletions: number; files: number }
   time: { created: number; updated: number; compacting?: number; archived?: number }
   metadata?: Record<string, unknown>
+  access?: SessionAccess
 }
 
 export type SessionStatus =
