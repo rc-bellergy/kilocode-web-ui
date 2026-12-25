@@ -22,6 +22,8 @@ const CF_TUNNEL_HEADERS = new Set([
   "cf-visitor",
 ])
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"])
+
 interface JwksCacheEntry {
   keysByKid: Map<string, crypto.JsonWebKey>
   fetchedAt: number
@@ -65,6 +67,7 @@ export function normalizeTeamDomain(raw: string | undefined): string | null {
     return null
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") return null
+  if (url.protocol === "http:" && !LOOPBACK_HOSTS.has(url.hostname)) return null
   if (url.username !== "" || url.password !== "") return null
   if (url.pathname !== "/" || url.search !== "" || url.hash !== "") return null
   return url.origin
@@ -74,22 +77,12 @@ export function clearJwksCache(): void {
   jwksCache.clear()
 }
 
-function parseExpectedAudiences(raw: string | undefined): Set<string> {
-  if (!raw) return new Set()
-  return new Set(
-    raw
-      .split(",")
-      .map((entry) => entry.trim())
-      .filter((entry) => entry.length > 0),
-  )
-}
-
-function audienceMatches(aud: unknown, expected: Set<string>): aud is string | string[] {
+function audienceMatches(aud: unknown, expectedAud: string): aud is string | string[] {
   if (typeof aud === "string") {
-    return aud.length > 0 && expected.has(aud)
+    return aud === expectedAud
   }
   if (Array.isArray(aud)) {
-    return aud.every((entry) => typeof entry === "string") && aud.some((entry) => expected.has(entry))
+    return aud.every((entry) => typeof entry === "string") && aud.includes(expectedAud)
   }
   return false
 }
@@ -205,8 +198,8 @@ export async function verifyCfAccessJwt(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<CfAccessIdentity | null> {
   const teamDomain = normalizeTeamDomain(env.CF_ACCESS_TEAM_DOMAIN)
-  const expectedAudiences = parseExpectedAudiences(env.CF_ACCESS_AUD)
-  if (!teamDomain || expectedAudiences.size === 0) return null
+  const expectedAud = env.CF_ACCESS_AUD?.trim() ?? ""
+  if (!teamDomain || expectedAud.length === 0) return null
   if (typeof token !== "string" || token.length === 0) return null
 
   const parts = token.split(".")
@@ -225,7 +218,7 @@ export async function verifyCfAccessJwt(
   if (!payload) return null
 
   if (typeof payload.iss !== "string" || normalizeTeamDomain(payload.iss) !== teamDomain) return null
-  if (!audienceMatches(payload.aud, expectedAudiences)) return null
+  if (!audienceMatches(payload.aud, expectedAud)) return null
 
   const nowSec = Math.floor(Date.now() / 1000)
   if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) return null

@@ -137,12 +137,13 @@ describe("cfAccess", () => {
       expect(certsHits).toBe(1)
     })
 
-    it("accepts string aud and comma-separated CF_ACCESS_AUD values", async () => {
+    it("accepts string aud matching a single trimmed CF_ACCESS_AUD value", async () => {
       const payload = basePayload({ aud: "aud-456" })
       const token = signJwt(payload, key1)
-      const identity = await verifyCfAccessJwt(token, baseEnv({ CF_ACCESS_AUD: "aud-123, aud-456" }))
+      const identity = await verifyCfAccessJwt(token, baseEnv({ CF_ACCESS_AUD: "  aud-456  " }))
       expect(identity?.email).toBe("cs-alice@company.com")
       expect(identity?.aud).toBe("aud-456")
+      expect(await verifyCfAccessJwt(token, baseEnv({ CF_ACCESS_AUD: "aud-123, aud-456" }))).toBeNull()
     })
 
     it("normalizes trailing slashes when comparing iss against CF_ACCESS_TEAM_DOMAIN", async () => {
@@ -172,7 +173,7 @@ describe("cfAccess", () => {
       const token = signJwt(basePayload(), key1)
       expect(await verifyCfAccessJwt(token, { CF_ACCESS_AUD: "aud-123" })).toBeNull()
       expect(await verifyCfAccessJwt(token, { CF_ACCESS_TEAM_DOMAIN: teamDomain })).toBeNull()
-      expect(await verifyCfAccessJwt(token, baseEnv({ CF_ACCESS_AUD: " , " }))).toBeNull()
+      expect(await verifyCfAccessJwt(token, baseEnv({ CF_ACCESS_AUD: "   " }))).toBeNull()
       expect(certsHits).toBe(0)
     })
 
@@ -295,9 +296,13 @@ describe("cfAccess", () => {
       expect(normalizeTeamDomain("  TEAM.cloudflareaccess.com  ")).toBe("https://team.cloudflareaccess.com")
     })
 
-    it("preserves http://127.0.0.1:<port> for local testing", () => {
+    it("preserves http:// only for loopback hosts for local testing", () => {
       expect(normalizeTeamDomain("http://127.0.0.1:8787")).toBe("http://127.0.0.1:8787")
       expect(normalizeTeamDomain("http://127.0.0.1:8787/")).toBe("http://127.0.0.1:8787")
+      expect(normalizeTeamDomain("http://localhost:8787")).toBe("http://localhost:8787")
+      expect(normalizeTeamDomain("http://[::1]:8787/")).toBe("http://[::1]:8787")
+      expect(normalizeTeamDomain("http://team.cloudflareaccess.com")).toBeNull()
+      expect(normalizeTeamDomain("http://example.com:8787")).toBeNull()
     })
 
     it("returns null for empty or invalid values", () => {
