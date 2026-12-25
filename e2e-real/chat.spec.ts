@@ -4,6 +4,7 @@ import { createSessionViaApi, deleteSessionViaApi, loginReal } from "./helpers"
 /** Pick the project with the fewest sessions (minimal memory injection →
  *  fast, stable real-model turns; avoids polluting busy directories). */
 async function pickQuietProject(page: import("@playwright/test").Page): Promise<string> {
+  await page.goto("/sessions")
   const select = page.getByTitle("Active project")
   await expect(select).toBeVisible({ timeout: 30_000 })
   const values = (await select.locator("option").evaluateAll((els) => els.map((el) => el.value))).filter(Boolean)

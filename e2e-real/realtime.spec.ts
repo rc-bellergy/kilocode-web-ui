@@ -12,8 +12,7 @@ test.describe("E2E-7R realtime updates and crash recovery (spawn mode, real kilo
     const dir = await selectTestProject(page)
 
     const page2 = await page.context().newPage()
-    await page2.goto("/")
-    await page2.getByTitle("Active project").selectOption(dir)
+    await page2.goto(`/sessions?directory=${encodeURIComponent(dir)}`)
 
     // Live cross-tab: create via tab 2, appears in tab 1 without reload.
     const created = await page2.evaluate(async (d) => {

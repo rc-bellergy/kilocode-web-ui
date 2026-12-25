@@ -86,6 +86,10 @@ test.describe("Member dashboard, view-only session mode, and triage gate E2E", (
     let page = await ctx.newPage()
     try {
       await page.goto("/")
+      await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible()
+      await expect(page.getByText(/no projects assigned to your account/i)).toBeVisible()
+
+      await page.goto("/sessions")
       await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
       await expect(page.getByTestId("project-badge")).toHaveCount(0)
       await expect(page.getByTitle("Active project")).toHaveCount(0)
@@ -106,6 +110,11 @@ test.describe("Member dashboard, view-only session mode, and triage gate E2E", (
     page = await ctx.newPage()
     try {
       await page.goto("/")
+      await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible()
+      await expect(page.locator(`a[data-project-worktree="${PROJECT_A}"]`)).toBeVisible()
+      await expect(page.getByText("project-b")).toHaveCount(0)
+      await page.locator(`a[data-project-worktree="${PROJECT_A}"]`).click()
+
       await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
       await expect(page.getByTestId("project-badge")).toHaveText("project-a")
       await expect(page.getByTitle("Active project")).toHaveCount(0)
@@ -126,6 +135,9 @@ test.describe("Member dashboard, view-only session mode, and triage gate E2E", (
     page = await ctx.newPage()
     try {
       await page.goto("/")
+      await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible()
+      await page.locator(`a[data-project-worktree="${PROJECT_A}"]`).click()
+
       await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
       await expect(page.getByTestId("project-badge")).toHaveCount(0)
       const select = page.getByTitle("Active project")
@@ -159,6 +171,7 @@ test.describe("Member dashboard, view-only session mode, and triage gate E2E", (
     const page = await ctx.newPage()
     try {
       await page.goto("/")
+      await page.locator(`a[data-project-worktree="${PROJECT_A}"]`).click()
       await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
 
       const devRow = page.locator("li", { has: page.locator(`a[href="/session/${sesDev}"]`) })
@@ -177,6 +190,14 @@ test.describe("Member dashboard, view-only session mode, and triage gate E2E", (
       await expect(devRow.getByTitle("Delete session")).toHaveCount(0)
       await expect(bobRow.getByTitle("Delete session")).toHaveCount(0)
       await expect(aliceRow.getByTitle("Delete session")).toBeVisible()
+
+      // Member owner filter labels own email with (you) and filters rows accurately.
+      const ownerSelect = page.getByLabel("Filter by owner")
+      await expect(ownerSelect.locator(`option[value="${ALICE}"]`)).toHaveText(`${ALICE} (you)`)
+      await ownerSelect.selectOption(ALICE)
+      await expect(aliceRow).toBeVisible()
+      await expect(bobRow).toHaveCount(0)
+      await expect(devRow).toHaveCount(0)
     } finally {
       await ctx.close()
     }
@@ -351,6 +372,7 @@ test.describe("Member dashboard, view-only session mode, and triage gate E2E", (
     const page = await ctx.newPage()
     try {
       await page.goto("/")
+      await page.locator(`a[data-project-worktree="${PROJECT_A}"]`).click()
       await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
       await page.getByRole("button", { name: "New session" }).click()
       await expect(page).toHaveURL(/\/session\/ses_/)
@@ -448,6 +470,7 @@ test.describe("Member dashboard, view-only session mode, and triage gate E2E", (
     let sesAlice = ""
     try {
       await alicePage.goto("/")
+      await alicePage.locator(`a[data-project-worktree="${PROJECT_A}"]`).click()
       await alicePage.getByRole("button", { name: "New session" }).click()
       await expect(alicePage).toHaveURL(/\/session\/ses_/)
       sesAlice = alicePage.url().split("/").pop()!

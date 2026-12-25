@@ -2,6 +2,7 @@ import { create } from "zustand"
 import { api, ApiError } from "./lib/api"
 import { connectEvents, disconnectEvents } from "./lib/events"
 import { loadNotifyPrefs, systemNotify } from "./lib/notify"
+import { normalizeDir } from "./lib/project"
 import type {
   Agent,
   AuthPrincipal,
@@ -38,6 +39,7 @@ interface AppState {
 
   // project scope
   projects: Project[]
+  projectSessionCounts: Record<string, number>
   directory: string | null
 
   // reference data
@@ -299,6 +301,7 @@ export const useStore = create<AppState>((set, get) => ({
   sseConnected: false,
   auth: null,
   projects: [],
+  projectSessionCounts: {},
   directory: null,
   agents: [],
   providers: [],
@@ -378,10 +381,19 @@ export const useStore = create<AppState>((set, get) => ({
       const byActivity = mergeProjects(projects, allSessions).sort(
         (a, b) => (b.time?.updated ?? 0) - (a.time?.updated ?? 0),
       )
+      const counts: Record<string, number> = {}
+      for (const p of byActivity) {
+        counts[normalizeDir(p.worktree)] = 0
+      }
+      for (const s of allSessions) {
+        if (!s.directory) continue
+        const key = normalizeDir(s.directory)
+        counts[key] = (counts[key] ?? 0) + 1
+      }
       const currentDir = get().directory
       const stillValid = currentDir !== null && byActivity.some((p) => p.worktree === currentDir)
       const nextDir = stillValid ? currentDir : (byActivity[0]?.worktree ?? null)
-      set({ projects: byActivity })
+      set({ projects: byActivity, projectSessionCounts: counts })
       if (nextDir !== currentDir) {
         // Late-learned or revoked directory: the event stream is connected
         // to the wrong (or missing) scope — re-point it. A plain set() would
@@ -394,8 +406,17 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   setDirectory(dir: string | null) {
+    const prevDir = get().directory
     const isMember = get().auth?.role === "member"
-    set({ directory: dir })
+    if (prevDir !== dir) {
+      set((s) => ({
+        directory: dir,
+        sessions: dir ? s.sessions.filter((x) => normalizeDir(x.directory) === normalizeDir(dir)) : [],
+        statuses: {},
+      }))
+    } else {
+      set({ directory: dir })
+    }
     if (isMember && dir === null) {
       disconnectEvents()
       set({ sessions: [], statuses: {}, questions: [], sseConnected: false })
@@ -451,7 +472,13 @@ export const useStore = create<AppState>((set, get) => ({
     try {
       const sessions = await api.get.sessions(directory)
       if (get().directory !== directory) return
-      set({ sessions: sessions.sort((a, b) => b.time.updated - a.time.updated) })
+      const sorted = sessions.sort((a, b) => b.time.updated - a.time.updated)
+      set((s) => ({
+        sessions: sorted,
+        ...(directory
+          ? { projectSessionCounts: { ...s.projectSessionCounts, [normalizeDir(directory)]: sorted.length } }
+          : {}),
+      }))
     } catch (err) {
       if (!(err instanceof ApiError && err.status === 401)) get().showToast(errText(err))
     }
@@ -579,7 +606,14 @@ export const useStore = create<AppState>((set, get) => ({
     const { directory } = get()
     try {
       const session = await api.post.createSession(directory)
-      set((s) => ({ sessions: [session, ...s.sessions.filter((x) => x.id !== session.id)] }))
+      set((s) => {
+        const nextSessions = [session, ...s.sessions.filter((x) => x.id !== session.id)]
+        const key = directory ? normalizeDir(directory) : null
+        return {
+          sessions: nextSessions,
+          ...(key ? { projectSessionCounts: { ...s.projectSessionCounts, [key]: nextSessions.length } } : {}),
+        }
+      })
       return session.id
     } catch (err) {
       get().showToast(errText(err))
@@ -591,10 +625,15 @@ export const useStore = create<AppState>((set, get) => ({
     const { directory } = get()
     try {
       await api.del.session(directory, id)
-      set((s) => ({
-        sessions: s.sessions.filter((x) => x.id !== id),
-        statuses: Object.fromEntries(Object.entries(s.statuses).filter(([k]) => k !== id)),
-      }))
+      set((s) => {
+        const nextSessions = s.sessions.filter((x) => x.id !== id)
+        const key = directory ? normalizeDir(directory) : null
+        return {
+          sessions: nextSessions,
+          statuses: Object.fromEntries(Object.entries(s.statuses).filter(([k]) => k !== id)),
+          ...(key ? { projectSessionCounts: { ...s.projectSessionCounts, [key]: nextSessions.length } } : {}),
+        }
+      })
       if (get().openSessionID === id) get().closeSession()
     } catch (err) {
       get().showToast(errText(err))
@@ -799,17 +838,27 @@ export const useStore = create<AppState>((set, get) => ({
         if (!info) break
         set((s) => {
           const rest = s.sessions.filter((x) => x.id !== info.id)
-          return { sessions: [info, ...rest].sort((a, b) => b.time.updated - a.time.updated) }
+          const nextSessions = [info, ...rest].sort((a, b) => b.time.updated - a.time.updated)
+          const key = s.directory ? normalizeDir(s.directory) : null
+          return {
+            sessions: nextSessions,
+            ...(key ? { projectSessionCounts: { ...s.projectSessionCounts, [key]: nextSessions.length } } : {}),
+          }
         })
         break
       }
       case "session.deleted": {
         const id = (p.sessionID ?? (p.info as SessionInfo | undefined)?.id) as string | undefined
         if (!id) break
-        set((s) => ({
-          sessions: s.sessions.filter((x) => x.id !== id),
-          unreadCompleted: s.unreadCompleted.filter((x) => x !== id),
-        }))
+        set((s) => {
+          const nextSessions = s.sessions.filter((x) => x.id !== id)
+          const key = s.directory ? normalizeDir(s.directory) : null
+          return {
+            sessions: nextSessions,
+            unreadCompleted: s.unreadCompleted.filter((x) => x !== id),
+            ...(key ? { projectSessionCounts: { ...s.projectSessionCounts, [key]: nextSessions.length } } : {}),
+          }
+        })
         notifiedBusyCycles.delete(id)
         if (get().openSessionID === id) get().closeSession()
         break

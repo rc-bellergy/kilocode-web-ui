@@ -3,10 +3,11 @@ import { Navigate, Route, Routes, useLocation } from "react-router-dom"
 import JevAutoApprove from "./components/JevAutoApprove"
 import PermissionInbox from "./components/PermissionInbox"
 import SettingsMenu from "./components/SettingsMenu"
-import Dashboard from "./pages/Dashboard"
 import Login from "./pages/Login"
 import Models from "./pages/Models"
+import Projects from "./pages/Projects"
 import Session from "./pages/Session"
+import Sessions from "./pages/Sessions"
 import { updateTitleBadge } from "./lib/notify"
 import type { AuthSessionResponse } from "./lib/types"
 import { useStore } from "./store"
@@ -193,7 +194,8 @@ export default function App() {
 
       <main className="min-h-0 flex-1 overflow-y-auto">
         <Routes>
-          <Route path="/" element={<Dashboard />} />
+          <Route path="/" element={<Projects />} />
+          <Route path="/sessions" element={<Sessions />} />
           <Route path="/session/:sessionID" element={<Session />} />
           <Route path="/models" element={isMember ? <Navigate to="/" replace /> : <Models />} />
           <Route path="*" element={<Navigate to="/" replace />} />

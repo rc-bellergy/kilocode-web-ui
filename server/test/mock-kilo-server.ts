@@ -207,8 +207,13 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
     return new Promise((r) => setTimeout(r, state.eventDelayMs))
   }
 
-  function createSession(directory: string): MockSession {
+  function createSession(
+    directory: string,
+    opts?: { title?: string; created?: number; updated?: number },
+  ): MockSession {
     const now = Date.now()
+    const created = typeof opts?.created === "number" ? opts.created : now
+    const updated = typeof opts?.updated === "number" ? opts.updated : created
     const id = makeID("ses_")
     const info = {
       id,
@@ -218,9 +223,9 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
       path: directory.replace(/^\//, ""),
       cost: 0,
       tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-      title: `New session - ${new Date(now).toISOString()}`,
+      title: typeof opts?.title === "string" ? opts.title : `New session - ${new Date(now).toISOString()}`,
       version: "7.7.5-mock",
-      time: { created: now, updated: now },
+      time: { created, updated },
     }
     const session: MockSession = { info, directory, messages: [] }
     state.sessions.set(id, session)
@@ -971,7 +976,11 @@ export function startMockKilo(opts: MockKiloOptions = {}): Promise<MockKilo> {
           return
         }
         case "/__control/create-session": {
-          const session = createSession((body.directory as string) ?? "/tmp/kilo-e2e/project-a")
+          const session = createSession((body.directory as string) ?? "/tmp/kilo-e2e/project-a", {
+            title: typeof body.title === "string" ? body.title : undefined,
+            created: typeof body.created === "number" ? body.created : undefined,
+            updated: typeof body.updated === "number" ? body.updated : undefined,
+          })
           json(res, 200, session.info)
           return
         }

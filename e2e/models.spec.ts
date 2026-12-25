@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test"
-import { createMockSession, login, openSession, openSettingsMenu, PROJECT_A, PROJECT_B, resetFavourites, resetMock } from "./helpers"
+import { createMockSession, login, openProject, openSession, openSettingsMenu, PROJECT_A, PROJECT_B, resetFavourites, resetMock } from "./helpers"
 
 test.beforeEach(async ({ page }) => {
   await resetMock()
@@ -52,8 +52,7 @@ test.describe("E2E-9 /models favourites", () => {
     // Switch to project-b (mock-alt is not offered there) and reopen /models
     // via the SPA settings-menu link so the project scope survives the
     // navigation.
-    await page.goto("/")
-    await page.getByTitle("Active project").selectOption(PROJECT_B)
+    await openProject(page, PROJECT_B)
     await openSettingsMenu(page)
     await page.getByRole("menuitem", { name: "Models" }).click()
     await expect(page).toHaveURL(/\/models$/)
@@ -66,7 +65,7 @@ test.describe("E2E-9 /models favourites", () => {
     // session.created event lands on the still-connected project-b stream.
     const sessionB = await createMockSession(PROJECT_B)
     await page.getByRole("link", { name: "Back to sessions" }).click()
-    await expect(page).toHaveURL(/\/$/)
+    await expect(page).toHaveURL(/\/sessions\?directory=/)
     const modelSelect = page.getByTitle("Model")
     await page.getByRole("link", { name: /New session -/ }).first().click()
     await expect(page.getByRole("button", { name: "Send" })).toBeVisible()
@@ -76,8 +75,7 @@ test.describe("E2E-9 /models favourites", () => {
       .not.toContain("mock-alt/alt-one")
 
     // Back in project-a it is selectable and sent with the prompt.
-    await page.goto("/")
-    await page.getByTitle("Active project").selectOption(PROJECT_A)
+    await openProject(page, PROJECT_A)
     const sessionA = await createMockSession(PROJECT_A)
     await openSession(page, sessionA)
     await expect(modelSelect.locator('option[value="mock-alt/alt-one"]')).toBeAttached()
