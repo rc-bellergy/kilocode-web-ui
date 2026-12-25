@@ -61,8 +61,9 @@ test.describe("Cloudflare Access principal state and member chrome", () => {
       await openSettingsMenu(page)
       const menu = page.getByRole("menu", { name: "Settings" })
       await expect(menu.getByRole("menuitem", { name: /Notifications/ })).toBeVisible()
-      await expect(menu.getByText("Cloudflare Access")).toBeVisible()
+      await expect(menu.getByText("Signed in via Cloudflare Access")).toBeVisible()
       await expect(menu.getByText("cs-alice@company.com")).toBeVisible()
+      await expect(menu.getByText("Read-only Triage")).toBeVisible()
       await expect(menu.getByRole("menuitem", { name: "Models" })).toHaveCount(0)
       await expect(menu.getByRole("menuitem", { name: /Command analysis/ })).toHaveCount(0)
       await expect(menu.getByRole("menuitem", { name: "Sign out" })).toHaveCount(0)
@@ -72,6 +73,47 @@ test.describe("Cloudflare Access principal state and member chrome", () => {
       await expect(page).toHaveURL(/localhost:\d+\/$|127\.0\.0\.1:\d+\/$/)
       await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
       expect(adminRequests).toEqual([])
+    } finally {
+      await context.close()
+    }
+  })
+
+  test("Cloudflare Access admin sees admin controls and read-only identity notice without Sign out", async ({
+    browser,
+    baseURL,
+  }) => {
+    writeAccessConfig({
+      users: {
+        "admin@company.com": {
+          role: "admin",
+        },
+      },
+    })
+    const token = await signCfJwt("admin@company.com")
+    const context = await browser.newContext({
+      baseURL,
+      extraHTTPHeaders: { "cf-access-jwt-assertion": token },
+    })
+    const page = await context.newPage()
+
+    try {
+      await page.goto("/")
+      await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
+      await expect(page).toHaveURL(/localhost:\d+\/$|127\.0\.0\.1:\d+\/$/)
+
+      await expect(page.getByTestId("member-pill")).toHaveCount(0)
+      await expect(page.getByTitle("Approvals & questions")).toBeVisible()
+      await expect(page.getByLabel("Auto-approve level")).toBeVisible()
+
+      await openSettingsMenu(page)
+      const menu = page.getByRole("menu", { name: "Settings" })
+      await expect(menu.getByRole("menuitem", { name: "Models" })).toBeVisible()
+      await expect(menu.getByRole("menuitem", { name: /Command analysis/ })).toBeVisible()
+      await expect(menu.getByText("Signed in via Cloudflare Access")).toBeVisible()
+      await expect(menu.getByText("admin@company.com")).toBeVisible()
+      await expect(menu.getByText("Admin", { exact: true })).toBeVisible()
+      await expect(menu.getByText("Read-only Triage")).toHaveCount(0)
+      await expect(menu.getByRole("menuitem", { name: "Sign out" })).toHaveCount(0)
     } finally {
       await context.close()
     }

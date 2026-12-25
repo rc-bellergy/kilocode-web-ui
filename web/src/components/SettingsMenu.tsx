@@ -14,6 +14,7 @@ import type { JevAnalysisSettingsPatch } from "../lib/types"
 export default function SettingsMenu() {
   const auth = useStore((s) => s.auth)
   const isMember = auth?.role === "member"
+  const isCfAccess = auth?.authMethod === "cf-access"
   const showToast = useStore((s) => s.showToast)
   const analysisSettings = useStore((s) => s.jevAnalysisSettings)
   const setJevAnalysisEnabled = useStore((s) => s.setJevAnalysisEnabled)
@@ -165,13 +166,7 @@ export default function SettingsMenu() {
             </span>
           </button>
           <div className="my-1 border-t border-zinc-800" />
-          {isMember ? (
-            <div className="px-3 py-2 text-xs text-zinc-400">
-              <p className="font-medium text-zinc-200">Cloudflare Access</p>
-              <p className="mt-0.5 truncate">{auth?.email ?? "member"}</p>
-              <p className="mt-0.5 text-zinc-500">Read-only Triage</p>
-            </div>
-          ) : (
+          {!isMember && (
             <>
               <div className="px-3 py-1.5">
                 <button
@@ -262,14 +257,22 @@ export default function SettingsMenu() {
                 )}
               </div>
               <div className="my-1 border-t border-zinc-800" />
-              <button
-                role="menuitem"
-                onClick={signOut}
-                className="flex w-full items-center rounded-lg px-3 py-2 text-left text-sm text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
-              >
-                Sign out
-              </button>
             </>
+          )}
+          {isCfAccess ? (
+            <div className="px-3 py-2 text-xs text-zinc-400">
+              <p className="font-medium text-zinc-200">Signed in via Cloudflare Access</p>
+              <p className="mt-0.5 truncate">{auth?.email ?? "unknown"}</p>
+              <p className="mt-0.5 text-zinc-500">{isMember ? "Read-only Triage" : "Admin"}</p>
+            </div>
+          ) : (
+            <button
+              role="menuitem"
+              onClick={signOut}
+              className="flex w-full items-center rounded-lg px-3 py-2 text-left text-sm text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
+            >
+              Sign out
+            </button>
           )}
         </div>
       )}
