@@ -1,19 +1,18 @@
 {
   "defaultMemberAgent": "triage",
   "users": {
-    "dev@company.com": {
+    "michael@designquest.com.hk": {
       "role": "admin"
     },
-    "cs-alice@company.com": {
+    "bellergy3@gmail.com": {
       "role": "member",
       "projects": [
-        "/Users/bellergy/Documents/Projects/project-a",
-        "/Users/bellergy/Documents/Projects/pms-monitor"
+        "/Users/bellergy/Documents/JobsMP/moko-cms/ioter-player-minipc"
       ]
     }
   },
   "projectRules": {
-    "/Users/bellergy/Documents/Projects/project-a": {
+    "/Users/bellergy/Documents/JobsMP/moko-cms/ioter-player-minipc": {
       "allowCommands": [
         "^\\./scripts/check-status\\.sh(\\s|$)"
       ],
