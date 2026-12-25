@@ -12,9 +12,9 @@ This project extends `kilocode-web` so trusted non-developer team members can lo
 ## 2. Goals, Non-Goals, and Anti-Goals
 
 ### Goals
-- **Identity-based access control via Cloudflare Access**: Recognize logged-in team members by their verified Cloudflare Access email and map each user to a role (`admin` or `member`) and an explicit list of allowed projects in a server-side config file (`data/access.json`), while keeping local password login (`KILO_WEB_PASSWORD`) as `admin` fallback for direct localhost/OrbStack access.
+- **Identity-based access control via Cloudflare Access (`1B`)**: Recognize external users automatically by their verified Cloudflare Access email (no password screen on Cloudflare Access) and map each user to a role (`admin` or `member`) and an explicit list of allowed projects in `data/access.json` (`3A`), while keeping the password login page strictly for direct local `127.0.0.1` / OrbStack emergency/dev access (without Cloudflare headers).
 - **Project isolation for members**: Ensure `member` users can only list, switch to, and query projects explicitly granted to them.
-- **Developer session protection**: Prevent `member` users from seeing, messaging, aborting, or deleting developer coding sessions, even inside shared projects, while allowing members with access to the same project to view and create triage sessions (and allowing `admin` developers to view all sessions, including member triage sessions).
+- **View-all, operate-own session rules within allowed projects (`2`)**: Within their allowed projects, allow `member` users to **view all sessions** (their own sessions, other colleagues' triage sessions, and developer sessions) in real time, while strictly restricting all interactive operations (sending prompts, aborting, answering questions, deleting) to **only the sessions created by that member themselves**.
 - **Read-only server & codebase investigation without per-project rewrites**: Provide a shared `triage` Kilo custom agent that automatically leverages each project's existing `AGENTS.md`, skills, check records, and diagnostic scripts, blocks file modifications, and explains findings in non-developer business language.
 - **Zero technical permission prompts for members**: Handle `bash` / `ssh` permission checks automatically on the `kilocode-web` backend using a read-only Jev classification gate + deterministic mutation blocklist + optional per-project command allowlist overrides, so non-technical users never see or approve raw shell permission dialogs.
 - **Simplified member UI**: Hide developer-only controls (`ModeSelect`, `ModelSelect`, `PermissionInbox`, `JevAutoApprove` shield, `/models`, and Jev gateway settings) when logged in as `member`.
@@ -75,9 +75,10 @@ export interface Principal {
    - If the email exists in `data/access.json` (and `enabled !== false`), attach the resolved `Principal` (`admin` or `member`) directly to `req`—no second password screen is shown.
    - **[Builder Call]** If a valid Cloudflare Access JWT is present on a request, do **not** fall back to the shared password cookie if the email is missing from `data/access.json`; instead return `403` (`{ authenticated: false, forbiddenEmail: email }`) and render a clear "Account `<email>` is not authorized—ask an administrator to add your email" state in the SPA.
 
-2. **Local Password Fallback (`kw_session` cookie)**:
-   - When `Cf-Access-Jwt-Assertion` is **not** present (e.g., developer accessing `http://127.0.0.1:5050` or `http://kilocode-web.orb.local` directly, or deployments without `CF_ACCESS_*` env vars), `kilocode-web` uses the existing HMAC session cookie (`KILO_WEB_PASSWORD`) and resolves to `{ authMethod: "password", email: null, role: "admin", projects: "*", agents: "*" }`.
-   - **[Builder Call]** If `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUD` are set, add an optional `CF_ACCESS_ALLOW_PASSWORD_FALLBACK` env toggle (default `1` so local `127.0.0.1:5050` direct developer access keeps working; can be set to `0` if strictly tunnel-only).
+2. **Local-Only Password Fallback (`kw_session` cookie — User Selected `1B`)**:
+   - External traffic entering via Cloudflare Tunnel + Cloudflare Access carries `Cf-Access-Jwt-Assertion` and never sees the password page.
+   - The password login page (`/login` with `KILO_WEB_PASSWORD`) is retained strictly as an emergency/debug fallback when accessing `http://127.0.0.1:5050` or `http://kilocode-web.orb.local` directly on the host machine (where no Cloudflare headers exist), resolving to `{ authMethod: "password", email: null, role: "admin", projects: "*", agents: "*" }`.
+   - **[Builder Call]** Any request carrying Cloudflare edge/tunnel headers (`cf-access-jwt-assertion`, `cf-connecting-ip`, `cf-ray`, `cf-visitor`) is treated as tunnel traffic and **never** falls back to the password cookie—if its Cloudflare Access JWT is missing or invalid, it fails closed with `401`.
 
 3. **Session Status Endpoint (`GET /api/auth/session`)**:
    - Extended backward-compatibly:
@@ -92,9 +93,9 @@ export interface Principal {
      }
      ```
 
-### 5.2 Authorization Config (`data/access.json`)
+### 5.2 Authorization Config (`data/access.json` — User Selected `3A`)
 
-Stored in `KILO_WEB_DATA_DIR` (default `<repo>/data/access.json`, mounted via `./data:/app/data` in Docker) and re-read on mtime change / per-request (matching `settings.ts`, so edits take effect immediately without restarting the container):
+User permissions are managed directly via `data/access.json` in `KILO_WEB_DATA_DIR` (default `<repo>/data/access.json`, mounted via `./data:/app/data` in Docker, with a tracked template at `data/access.example.json` or documented in `README.md`) and re-read on mtime change / per-request (matching `settings.ts`, so edits take effect immediately without restarting the container):
 
 ```json
 {
@@ -125,10 +126,10 @@ Stored in `KILO_WEB_DATA_DIR` (default `<repo>/data/access.json`, mounted via `.
 - **[Builder Call]** Project paths in `users.<email>.projects` and `projectRules` are normalized by stripping trailing slashes (except `"/"`) and matched by exact path equality against `project.worktree` / `session.directory` / `?directory=`, preventing prefix-collision bugs (e.g. `/projects/app` must not match `/projects/app-secret`).
 - Optional per-user `"agents": ["triage", ...]` overrides `defaultMemberAgent` if a future specialized read-only agent is created for a specific team.
 
-### 5.3 Session Isolation & Triage History (`data/triage-sessions.json`)
+### 5.3 Session Ownership & View-Only Rules (`data/triage-sessions.json` — User Selected `2`)
 
-- **Problem**: `kilo serve` stores all sessions in one shared SQLite DB, and a newly created session (`POST /session`) has no immutable creator role field.
-- **[Builder Call]** `kilocode-web` maintains `data/triage-sessions.json` (atomic tmp+rename write, cached in memory):
+- **Problem**: `kilo serve` stores all sessions in one shared SQLite DB, and a newly created session (`POST /session`) has no immutable creator email or triage flag.
+- **Registry**: `kilocode-web` maintains `data/triage-sessions.json` (atomic tmp+rename write, cached in memory):
   ```json
   {
     "sessions": {
@@ -140,36 +141,39 @@ Stored in `KILO_WEB_DATA_DIR` (default `<repo>/data/access.json`, mounted via `.
     }
   }
   ```
-   - **Visibility & lifecycle rules**:
-     - A `member` can see and interact with a session `S` **if and only if** `S.id` is registered in `triage-sessions.json` **and** `S.directory` is in the member's allowed `projects`.
-     - **[Builder Call]** Sessions registered in `triage-sessions.json` are **permanently read-only triage sessions**, even when opened by an `admin` developer. An `admin` can view any triage session (e.g. via a shared `/session/:id` link) and send read-only `triage` follow-up prompts in it, but `proxy.ts`, `triageGate.ts`, and `Session.tsx` keep the session locked to the `triage` agent and automatic read-only permission gate. When a real software bug needs code changes, the developer fixes it in a normal developer session or VS Code—preserving the triage session as an intact shared check record and avoiding race conditions between `triageGate` auto-rejection and developer write/approval flows.
-     - Consequently:
-       1. Members **never** see, open, prompt, abort, or delete developer VS Code / `admin` sessions.
-       2. Two members granted the same project **can** view past triage sessions in that project (acting as shared investigation history), and if a triage investigation uncovers a real bug, the member can share the `/session/:id` link with an `admin` developer for context.
+- **Visibility vs. Operation rules for `member`**:
+  1. **View all sessions in allowed projects**: For any session `S` whose normalized `directory` is in `principal.projects`, a `member` can **list and open `S` in view-only mode**—including their own sessions, other colleagues' triage sessions, and developer/VS Code sessions in that project (with live SSE transcript and status streaming).
+  2. **Operate ONLY own sessions**: A `member` can send prompts, abort, answer/reject questions, or delete a session `S` **if and only if** `S.id` is registered in `triage-sessions.json`, `S.directory` is in `principal.projects`, **and** `triageSessions[S.id].createdBy === principal.email`.
+  3. **Session ownership metadata**: Backend responses returning `SessionInfo` (`GET /session`, `GET /experimental/session`, `GET /session/:id`, `POST /session`, and SSE `session.created`/`session.updated`) attach `access?: { triage: boolean; createdBy: string | null; canOperate: boolean }` computed for the requesting `Principal` so the UI accurately renders view-only vs. interactive controls.
+  4. **[Builder Call] Permanent read-only lock on triage sessions**: Sessions registered in `triage-sessions.json` remain permanently locked to the `triage` agent and automatic `triageGate.ts` read-only permission gate even when opened by an `admin` developer (an `admin` can view or send `triage` follow-ups, while actual code edits happen in normal developer sessions or VS Code).
 
 ### 5.4 Backend Proxy Policy Enforcement (`server/src/proxy.ts`)
 
-For `role === "admin"`, `proxy.ts` behaves identically to today, **except** that `POST /session/:id/prompt_async` on a session registered in `triage-sessions.json` still enforces `agent: "triage"` (see §5.3 permanent triage-session rule) and `GET /permission` excludes triage-session permissions already owned by `triageGate.ts`.
+For `role === "admin"`, `proxy.ts` behaves identically to today, **except** that `POST /session/:id/prompt_async` on a session registered in `triage-sessions.json` still enforces `agent: "triage"` (see §5.3 permanent triage-session rule), `SessionInfo` payloads include `access`, and `GET /permission` excludes triage-session permissions already owned by `triageGate.ts`.
+
+**[Builder Call] Authoritative Session Directory Resolution**: Because a `member` could pass a forged `?directory=/allowed/project` query while requesting `/session/:otherProjectSessionID`, `proxy.ts` maintains an in-memory `sessionID -> normalizedDirectory` cache (populated from session list/create responses and SSE events, with an upstream `GET /session/:id` lookup on cache miss) and always checks the session's **actual** `directory` against `principal.projects`.
 
 For `role === "member"`, `proxy.ts` enforces an explicit route allowlist and payload filter (any unlisted `/api/kilo/*` path/method returns `403`):
 
 | Route | Enforcement for `member` |
 |---|---|
 | `GET /project` | Upstream response filtered to entries whose normalized `worktree` is in `principal.projects`. |
-| `GET /experimental/session` | Upstream response filtered to sessions in `triage-sessions.json` whose `directory` is in `principal.projects`. |
-| `GET /session` | Requires `?directory=` in `principal.projects` (else `403`); response filtered to `triage-sessions.json`. |
+| `GET /experimental/session` | Upstream response filtered to sessions whose normalized `directory` is in `principal.projects` (all sessions in allowed projects, annotated with `access`). |
+| `GET /session` | Requires `?directory=` in `principal.projects` (else `403`); returns all sessions in that project annotated with `access`. |
 | `POST /session` | Requires `?directory=` in `principal.projects` (else `403`); registers returned `session.id` in `triage-sessions.json` with `createdBy: principal.email`. |
-| `GET /session/status` | Filtered to session IDs allowed for this member. |
-| `GET /session/:id`, `GET /session/:id/message` | Verifies `:id` is in `triage-sessions.json` and its `directory` is in `principal.projects` (else `404`/`403`). |
-| `POST /session/:id/prompt_async` | Verifies `:id` is an allowed triage session; parses JSON body and **forces `agent`** to an allowed agent in `principal.agents` (defaulting to `"triage"`), stripping any unauthorized `agent` override. **[Builder Call]** Strips `model` override from `member` requests so the agent uses its configured/default model consistently. |
-| `POST /session/:id/abort` | Verifies `:id` is an allowed triage session. |
-| `DELETE /session/:id` | **[Builder Call]** Allowed only when `:id` is in `triage-sessions.json` and created by the same `principal.email` (so members can clean up their own scratch sessions without deleting colleagues' check records; `admin` can delete any). Removes entry from `triage-sessions.json`. |
+| `GET /session/status` | Filtered to sessions whose actual `directory` is in `principal.projects`. |
+| `GET /session/:id`, `GET /session/:id/message` | Verifies `:id`'s actual `directory` is in `principal.projects` (else `403`/`404`). |
+| `GET /file/content` | Allowed **only** when `?directory=` is in `principal.projects` and the resolved `?path=` stays strictly inside that project directory (so `<PlanViewer />` works safely when viewing developer sessions without allowing arbitrary host path traversal). |
+| `POST /session/:id/prompt_async` | Requires `:id` in `triage-sessions.json` with `createdBy === principal.email` and `directory ∈ principal.projects` (else `403`); parses JSON body, **forces `agent`** to `principal.agents` (default `"triage"`), and strips `model` override. |
+| `POST /session/:id/abort` | Requires `:id` in `triage-sessions.json` with `createdBy === principal.email` and `directory ∈ principal.projects` (else `403`). |
+| `DELETE /session/:id` | Requires `:id` in `triage-sessions.json` with `createdBy === principal.email` and `directory ∈ principal.projects` (else `403`); removes entry from `triage-sessions.json`. |
 | `GET /agent` | Requires `?directory=` in `principal.projects` (or omitted); filters list to `principal.agents` (e.g. `triage` only). |
 | `GET /provider` | Allowed for allowed `directory` so UI can render model names on assistant messages. |
-| `GET /question`, `POST /question/:id/reply`, `POST /question/:id/reject` | `GET /question` filtered to allowed triage `sessionID`s; reply/reject verified against cached `questionID -> sessionID` ownership. |
-| `GET /permission` | Always returns `[]` for `member` (permissions are handled server-side). |
+| `GET /question` | Filtered to sessions owned by `principal.email` (`createdBy === principal.email`). |
+| `POST /question/:id/reply`, `POST /question/:id/reject` | Verified against cached `questionID -> sessionID` ownership; requires `createdBy === principal.email` (else `403`). |
+| `GET /permission` | Always returns `[]` for `member` (triage permissions are handled server-side; developer session permissions are never exposed to members). |
 | `POST /permission/:id/reply` | Always returns `403` for `member`. |
-| `GET /event` (SSE) | Multiplexer filters every upstream `data:` JSON frame before writing to a `member` response: forwards `server.connected` and `server.heartbeat`; drops `permission.*`; forwards `session.*`, `message.*`, and `question.*` **only** when `properties.sessionID` (or `properties.info.id`) belongs to an allowed triage session for this member. |
+| `GET /event` (SSE) | Multiplexer filters every upstream `data:` JSON frame before writing to a `member` response: forwards `server.connected` and `server.heartbeat`; drops `permission.*`; forwards `question.*` **only** for sessions owned by `principal.email`; forwards `session.*` and `message.*` when the session's actual `directory` is in `principal.projects`. |
 
 Non-proxy `/api/*` routes for `member`:
 - `GET /api/health`: returns `{ kilo: { ready: boolean } }` (same sanitized view as non-admin).
@@ -255,10 +259,11 @@ When `role === "member"` (from `GET /api/auth/session` stored in Zustand `useSto
   - If authenticated via `cf-access`, hide **Sign out** (or replace with read-only signed-in email indicator, since session lifecycle is owned by Cloudflare Access).
 - **Dashboard (`Dashboard.tsx` & `ProjectSelect.tsx`)**:
   - Shows only allowed projects (`ProjectSelect` renders normally when >1 allowed project, or static project badge when 1 allowed project, or an informative empty state if 0 projects assigned).
-  - Shows only triage sessions in the selected project; hide delete button on sessions created by *other* colleagues (`s.canDelete` / creator check).
+  - Lists **all** sessions in the selected allowed project (showing creator email / `dev` badge so members can tell their own sessions apart from colleagues' and developers' sessions); the `Delete` button only appears on sessions where `s.access?.canOperate === true` (i.e. created by this member).
 - **Session Page (`Session.tsx`)**:
-  - When `role === "member"` (or when `admin` views a session marked as a triage session), hide `<ModeSelect />`, `<ModelSelect />`, and permission approval cards (showing a subtle `Triage (Read-Only)` badge instead).
-  - Keep `<QuestionForm />` (for clarifying business questions from the `triage` agent), streaming reasoning/tool cards, markdown output, and `Abort` button.
+  - When `role === "member"` (or when `admin` views a triage session), hide `<ModeSelect />`, `<ModelSelect />`, and permission approval cards.
+  - **Own session (`session.access?.canOperate !== false`)**: keep composer textarea, `Send`, `Abort`, and `<QuestionForm />` (for clarifying business questions from the `triage` agent).
+  - **Other user's / developer's session (`session.access?.canOperate === false`)**: render the full live-streaming transcript in **view-only mode**—hide the prompt composer, `Send`, `Abort`, and interactive `<QuestionForm />` buttons, showing a compact footer bar (`View-only · created by <email>` or `View-only · developer session`).
 - **Unauthorized Cloudflare User Screen**:
   - When `/api/auth/session` returns `forbiddenEmail`, render a clean standalone notice screen instead of the password login form.
 
