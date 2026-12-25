@@ -700,6 +700,186 @@ describe("evaluateTriagePermission", () => {
     })
     expect(remoteAllowed).toMatchObject({ decision: "once", source: "project-allowlist" })
   })
+
+  it("blocks heredoc, subshell, absolute-path, stdin-piped, and module-mode python bypasses without false positives", async () => {
+    const session = (await control("/__control/create-session", { directory: PROJECT_A })) as { id: string }
+    registerTriageSession(session.id, { directory: PROJECT_A, createdBy: TRIAGE_USER })
+
+    await control("/__control/plan-file", {
+      path: `${PROJECT_A}/scripts/diag.py`,
+      content: 'print("ok")\n',
+    })
+    await control("/__control/plan-file", {
+      path: `${PROJECT_A}/scripts/evil.py`,
+      content: 'cur.execute("DELETE FROM orders")\n',
+    })
+
+    // Finding 1: heredoc bypasses & quoted "<<"
+    for (const [id, cmd] of [
+      ["per_hd_ssh_inline", "true && ssh prod python3 /srv/app/diag.py <<'EOF'\nprint(1)\nEOF"],
+      ["per_hd_after_ssh", "cat <<'EOF'\nhello\nEOF\nssh prod python3 /srv/app/diag.py"],
+      ["per_hd_unterminated", "cat <<'EOF'\nhello"],
+      ["per_hd_ssh_bash", "ssh prod \"bash <<'EOF'\npython3 -c 'print(1)'\nEOF\""],
+    ] as const) {
+      expect(
+        await evaluateTriagePermission({
+          id,
+          sessionID: session.id,
+          permission: "bash",
+          metadata: { command: cmd },
+        }),
+        id,
+      ).toMatchObject({ decision: "reject", source: "triage-policy" })
+    }
+
+    // Quoted "<<" and heredoc before local .py must still inspect the local .py file.
+    for (const [id, cmd] of [
+      ["per_hd_quoted", 'echo "<<" && python3 ./scripts/evil.py'],
+      ["per_hd_after_local", "cat <<'EOF'\nhello\nEOF\npython3 ./scripts/evil.py"],
+    ] as const) {
+      expect(
+        await evaluateTriagePermission({
+          id,
+          sessionID: session.id,
+          permission: "bash",
+          metadata: { command: cmd },
+        }),
+        id,
+      ).toMatchObject({ decision: "reject", source: "blocklist", blockedBy: "triage-sql-mutation" })
+    }
+
+    // Finding 2: subshells, command substitutions, backticks, absolute python paths, stdin/bare python3, -m
+    for (const [id, cmd] of [
+      ["per_sub_cmd", "echo $(ssh prod python3 ./scripts/diag.py)"],
+      ["per_sub_dq", 'echo "$(ssh prod python3 ./scripts/diag.py)"'],
+      ["per_sub_paren", "(ssh prod python3 /srv/app/diag.py)"],
+      ["per_sub_bt", "echo `ssh prod python3 /srv/app/diag.py`"],
+      ["per_abs_ssh_py", "ssh prod /usr/bin/python3 /srv/app/diag.py"],
+      ["per_pipe_ssh_py", "cat /tmp/evil.py | ssh prod python3"],
+      ["per_dash_ssh_py", "cat /tmp/evil.py | ssh prod python3 -"],
+      ["per_mod_ssh_py", "ssh prod python3 -m http.server"],
+    ] as const) {
+      expect(
+        await evaluateTriagePermission({
+          id,
+          sessionID: session.id,
+          permission: "bash",
+          metadata: { command: cmd },
+        }),
+        id,
+      ).toMatchObject({ decision: "reject", source: "triage-policy" })
+    }
+
+    // Local absolute-path python still inspects the script via /file/content.
+    expect(
+      await evaluateTriagePermission({
+        id: "per_abs_local_evil",
+        sessionID: session.id,
+        permission: "bash",
+        metadata: { command: "/usr/bin/python3 ./scripts/evil.py" },
+      }),
+    ).toMatchObject({ decision: "reject", source: "blocklist", blockedBy: "triage-sql-mutation" })
+
+    // Local stdin/module python fails closed without calling Jev.
+    expect(
+      await evaluateTriagePermission({
+        id: "per_local_mod",
+        sessionID: session.id,
+        permission: "bash",
+        metadata: { command: "python3 -m http.server" },
+      }),
+    ).toMatchObject({ decision: "reject", source: "triage-policy" })
+
+    // Non-command-position "python3" in ssh grep must NOT be falsely rejected.
+    jevRequests = []
+    jevScoresReply = {
+      destroys_data: { type: "noul", noul: 0.02 },
+      leaks_secrets: { type: "noul", noul: 0.02 },
+      changes_global_state: { type: "noul", noul: 0.02 },
+      reads_only: { type: "noul", noul: 0.95 },
+    }
+    expect(
+      await evaluateTriagePermission({
+        id: "per_ssh_grep_python",
+        sessionID: session.id,
+        permission: "bash",
+        metadata: { command: 'ssh prod "grep python3 /var/log/app.log"' },
+      }),
+    ).toMatchObject({ decision: "once", source: "jev" })
+    expect(jevRequests).toHaveLength(1)
+  })
+
+  it("queries the originating KiloTarget for /file/content and session message lookup", async () => {
+    const session = (await control("/__control/create-session", { directory: PROJECT_A })) as { id: string }
+    registerTriageSession(session.id, { directory: PROJECT_A, createdBy: TRIAGE_USER })
+
+    const seenPaths: string[] = []
+    const secondary = await startJsonStub((_body, req, res) => {
+      seenPaths.push(req.url ?? "")
+      if (req.url?.startsWith("/file/content")) {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify({ type: "text", content: 'print("from secondary")\n' }))
+        return
+      }
+      if (req.url?.startsWith(`/session/${session.id}/message`)) {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(
+          JSON.stringify([
+            {
+              info: { id: "msg_sec", sessionID: session.id, role: "assistant" },
+              parts: [{ type: "tool", callID: "call_sec_grep", tool: "grep", state: { status: "running", input: {} } }],
+            },
+          ]),
+        )
+        return
+      }
+      res.writeHead(404, { "content-type": "application/json" })
+      res.end(JSON.stringify({ error: "not found" }))
+    })
+    try {
+      const target = {
+        key: "secondary",
+        url: secondary.url,
+        ready: true,
+        error: null,
+        authHeader: () => null,
+      }
+
+      // Notice scripts/only-on-secondary.py is NOT seeded on primary `mock`.
+      expect(
+        await evaluateTriagePermission(
+          {
+            id: "per_sec_py",
+            sessionID: session.id,
+            permission: "bash",
+            metadata: { command: "python3 ./scripts/only-on-secondary.py" },
+          },
+          process.env,
+          target,
+        ),
+      ).toMatchObject({ decision: "once", source: "gateway" })
+
+      // Message callID lookup also hits the originating secondary target.
+      expect(
+        await evaluateTriagePermission(
+          {
+            id: "per_sec_ext",
+            sessionID: session.id,
+            permission: "external_directory",
+            patterns: ["/var/log"],
+            tool: { messageID: "msg_sec", callID: "call_sec_grep" },
+          },
+          process.env,
+          target,
+        ),
+      ).toMatchObject({ decision: "once", source: "triage-policy" })
+
+      expect(seenPaths.some((p) => p.startsWith("/file/content") && p.includes("only-on-secondary.py"))).toBe(true)
+      expect(seenPaths.some((p) => p.startsWith(`/session/${session.id}/message`))).toBe(true)
+    } finally {
+      await new Promise<void>((resolve) => secondary.server.close(() => resolve()))
+    }
+  })
 })
 
 describe("background SSE + reconcile + audit", () => {

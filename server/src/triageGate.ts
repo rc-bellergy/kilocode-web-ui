@@ -23,9 +23,7 @@ import {
   buildInlineScriptPayload,
   buildScriptPayload,
   enrichEnabled,
-  extractScriptPath,
   fetchSessionMessages,
-  isInlinePython,
   resolveCommandCwd,
 } from "./jev-enrich.js"
 import { kilo, type KiloTarget } from "./kilo.js"
@@ -52,17 +50,18 @@ export interface TriagePermissionRequest {
 }
 
 const MAX_COMMAND_CHARS = 8_192
+const MAX_PARSE_DEPTH = 6
 const RECONCILE_INTERVAL_MS = 2_500
 const SSE_RECONNECT_MS = 1_000
 const REQUEST_TIMEOUT_MS = 5_000
 const DEFAULT_SCRIPT_MAX_BYTES = 16_384
 const DEFAULT_ENRICH_TIMEOUT_MS = 3_000
 const EXTERNAL_DIR_READ_TOOLS = new Set(["read", "glob", "grep", "skill"])
-const RUNNER_PREFIXES = new Set(["env", "exec", "nohup", "command"])
+const RUNNER_PREFIXES = new Set(["env", "exec", "nohup", "command", "uv", "uvx"])
+const PYTHON_BASENAME_RE = /^python(?:[23](?:\.\d+)?)?$/
 const SSH_VALUE_FLAGS = new Set([
   "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w",
 ])
-const HEREDOC = /<</
 
 const TRIAGE_MUTATION_RULES: BlockRule[] = [
   {
@@ -105,11 +104,231 @@ export function triageBlocklistMatch(command: string, env: NodeJS.ProcessEnv = p
 
 // ---------------------------------------------------------------- shell helpers
 
-/** Split a shell command on top-level separators without breaking quoted arguments. */
+interface HeredocStripResult {
+  text: string
+  hasHeredoc: boolean
+  unterminated: boolean
+}
+
+function parseHeredocDelimiter(line: string, startIndex: number): { delimiter: string; stripTabs: boolean } | null {
+  let i = startIndex
+  let stripTabs = false
+  if (line[i] === "-") {
+    stripTabs = true
+    i++
+  }
+  while (i < line.length && (line[i] === " " || line[i] === "\t")) i++
+  if (i >= line.length) return null
+
+  let delimiter = ""
+  let quote: string | null = null
+  let hasContent = false
+  while (i < line.length) {
+    const ch = line[i]
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < line.length) {
+        delimiter += line[++i]
+        hasContent = true
+        i++
+        continue
+      }
+      if (ch === quote) {
+        quote = null
+        i++
+        continue
+      }
+      delimiter += ch
+      hasContent = true
+      i++
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      hasContent = true
+      i++
+      continue
+    }
+    if (ch === "\\" && i + 1 < line.length) {
+      delimiter += line[++i]
+      hasContent = true
+      i++
+      continue
+    }
+    if (/[\s;|&<>()]/.test(ch)) break
+    delimiter += ch
+    hasContent = true
+    i++
+  }
+  if (quote !== null || !hasContent || !delimiter) return null
+  return { delimiter, stripTabs }
+}
+
+/**
+ * Strip unquoted heredoc bodies while preserving non-heredoc command lines.
+ * Quoted `"<<"`, here-strings (`<<<`), and multiline quoted strings are ignored.
+ */
+function stripUnquotedHeredocs(command: string): HeredocStripResult {
+  const lines = command.split("\n")
+  const out: string[] = []
+  const queue: Array<{ delimiter: string; stripTabs: boolean }> = []
+  let quote: string | null = null
+  let hasHeredoc = false
+  let unterminated = false
+  let idx = 0
+  while (idx < lines.length) {
+    const line = lines[idx++]
+    out.push(line)
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i]
+      if (quote) {
+        if (ch === "\\" && quote === '"' && i + 1 < line.length) {
+          i++
+          continue
+        }
+        if (ch === quote) quote = null
+        continue
+      }
+      if (ch === "\\" && i + 1 < line.length) {
+        i++
+        continue
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch
+        continue
+      }
+      if (ch === "<" && line[i + 1] === "<" && line[i + 2] !== "<") {
+        hasHeredoc = true
+        const parsed = parseHeredocDelimiter(line, i + 2)
+        if (!parsed) {
+          unterminated = true
+          return { text: out.join("\n"), hasHeredoc, unterminated }
+        }
+        queue.push(parsed)
+        i++
+      }
+    }
+    while (quote === null && queue.length > 0) {
+      const current = queue.shift()!
+      let closed = false
+      while (idx < lines.length) {
+        const bodyLine = lines[idx++]
+        const candidate = current.stripTabs ? bodyLine.replace(/^\t+/, "") : bodyLine
+        if (candidate === current.delimiter) {
+          closed = true
+          break
+        }
+      }
+      if (!closed) {
+        unterminated = true
+        return { text: out.join("\n"), hasHeredoc, unterminated }
+      }
+    }
+  }
+
+  return { text: out.join("\n"), hasHeredoc, unterminated }
+}
+
+/** Find matching `)` index starting right after `(`, respecting quotes and nested parens. */
+function findMatchingParen(text: string, openIndex: number): number {
+  let depth = 1
+  let quote: string | null = null
+  for (let i = openIndex + 1; i < text.length; i++) {
+    const ch = text[i]
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < text.length) {
+        i++
+        continue
+      }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      i++
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      continue
+    }
+    if (ch === "`") {
+      const end = findClosingBacktick(text, i)
+      if (end === -1) return -1
+      i = end
+      continue
+    }
+    if (ch === "(") depth++
+    else if (ch === ")") {
+      depth--
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+function findClosingBacktick(text: string, openIndex: number): number {
+  for (let i = openIndex + 1; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === "\\" && i + 1 < text.length) {
+      i++
+      continue
+    }
+    if (ch === "`") return i
+  }
+  return -1
+}
+
+/** Extract `(...)` subshells, `$(...)` command substitutions, and backtick commands. */
+function extractEmbeddedSubcommands(text: string): { subcommands: string[]; overflow: boolean } {
+  const subcommands: string[] = []
+  let quote: string | null = null
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      continue
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      i++
+      continue
+    }
+    if (ch === "'" && quote === null) {
+      quote = "'"
+      continue
+    }
+    if (ch === '"') {
+      quote = quote === '"' ? null : '"'
+      continue
+    }
+    if (ch === "$" && text[i + 1] === "(") {
+      const close = findMatchingParen(text, i + 1)
+      if (close === -1) return { subcommands, overflow: true }
+      subcommands.push(text.slice(i + 2, close))
+      i = close
+      continue
+    }
+    if (ch === "`") {
+      const close = findClosingBacktick(text, i)
+      if (close === -1) return { subcommands, overflow: true }
+      subcommands.push(text.slice(i + 1, close))
+      i = close
+      continue
+    }
+    if (quote === null && ch === "(") {
+      const close = findMatchingParen(text, i)
+      if (close === -1) return { subcommands, overflow: true }
+      subcommands.push(text.slice(i + 1, close))
+      i = close
+    }
+  }
+  return { subcommands, overflow: false }
+}
+
+/** Split a shell command on top-level separators without breaking quotes or subshells. */
 function splitTopLevelSegments(command: string): string[] {
   const segments: string[] = []
   let cur = ""
   let quote: string | null = null
+  let parenDepth = 0
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]
     if (quote) {
@@ -127,6 +346,30 @@ function splitTopLevelSegments(command: string): string[] {
     }
     if (ch === "'" || ch === '"') {
       quote = ch
+      cur += ch
+      continue
+    }
+    if (ch === "`") {
+      const close = findClosingBacktick(command, i)
+      if (close === -1) {
+        cur += command.slice(i)
+        break
+      }
+      cur += command.slice(i, close + 1)
+      i = close
+      continue
+    }
+    if (ch === "(") {
+      parenDepth++
+      cur += ch
+      continue
+    }
+    if (ch === ")") {
+      if (parenDepth > 0) parenDepth--
+      cur += ch
+      continue
+    }
+    if (parenDepth > 0) {
       cur += ch
       continue
     }
@@ -150,6 +393,27 @@ function splitTopLevelSegments(command: string): string[] {
   }
   if (cur.trim()) segments.push(cur.trim())
   return segments
+}
+
+/** Collect all top-level segments plus recursively extracted subshell/command-sub segments. */
+function collectAllCommandSegments(
+  text: string,
+  depth = 0,
+): { segments: string[]; overflow: boolean } {
+  if (depth > MAX_PARSE_DEPTH) return { segments: [], overflow: true }
+  const segments: string[] = []
+  let overflow = false
+  for (const segment of splitTopLevelSegments(text)) {
+    segments.push(segment)
+    const embedded = extractEmbeddedSubcommands(segment)
+    if (embedded.overflow) return { segments, overflow: true }
+    for (const sub of embedded.subcommands) {
+      const nested = collectAllCommandSegments(sub, depth + 1)
+      if (nested.overflow) return { segments, overflow: true }
+      segments.push(...nested.segments)
+    }
+  }
+  return { segments, overflow }
 }
 
 /** Shell-ish tokenizer respecting single/double quotes and backslash escapes. */
@@ -192,22 +456,133 @@ function tokenize(segment: string): string[] {
   return tokens
 }
 
-function extractSshRemoteCommand(segment: string): string | null {
-  const tokens = tokenize(segment)
+function skipLeadingWrappers(tokens: string[]): number {
   let i = 0
   while (i < tokens.length) {
-    if (RUNNER_PREFIXES.has(tokens[i])) {
+    const tok = tokens[i]
+    if (RUNNER_PREFIXES.has(tok)) {
       i++
+      if (tok === "uv" && tokens[i] === "run") i++
+      if (tok === "env") {
+        while (i < tokens.length && tokens[i].startsWith("-")) {
+          i += tokens[i] === "-u" ? 2 : 1
+        }
+      }
       continue
     }
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
       i++
       continue
     }
     break
   }
+  return i
+}
+
+function isPythonExecutable(token: string): boolean {
+  return PYTHON_BASENAME_RE.test(path.posix.basename(token))
+}
+
+interface SegmentPythonInfo {
+  isPythonCommand: boolean
+  scriptPath: string | null
+  assignedScript: string | null
+  assignedVar: string | null
+  usesVarScript: string | null
+  isInline: boolean
+}
+
+function inspectSegmentPython(segment: string): SegmentPythonInfo {
+  const tokens = tokenize(segment)
+  const empty: SegmentPythonInfo = {
+    isPythonCommand: false,
+    scriptPath: null,
+    assignedScript: null,
+    assignedVar: null,
+    usesVarScript: null,
+    isInline: false,
+  }
+  if (tokens.length === 0) return empty
+
+  let i = 0
+  let assignedScript: string | null = null
+  let assignedVar: string | null = null
+  while (i < tokens.length) {
+    const tok = tokens[i]
+    if (RUNNER_PREFIXES.has(tok)) {
+      i++
+      if (tok === "uv" && tokens[i] === "run") i++
+      if (tok === "env") {
+        while (i < tokens.length && tokens[i].startsWith("-")) {
+          i += tokens[i] === "-u" ? 2 : 1
+        }
+      }
+      continue
+    }
+    const assignMatch = tok.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/)
+    if (assignMatch) {
+      if (assignMatch[2].endsWith(".py")) {
+        assignedVar = assignMatch[1]
+        assignedScript = assignMatch[2]
+      }
+      i++
+      continue
+    }
+    break
+  }
+
+  const exe = tokens[i]
+  if (!exe) {
+    return { ...empty, assignedScript, assignedVar }
+  }
+  if (isPythonExecutable(exe)) {
+    let j = i + 1
+    while (j < tokens.length) {
+      const arg = tokens[j]
+      if (arg === "-c" || arg === "-") {
+        return { isPythonCommand: true, scriptPath: null, assignedScript, assignedVar, usesVarScript: null, isInline: true }
+      }
+      if (arg === "-m") {
+        return { isPythonCommand: true, scriptPath: null, assignedScript, assignedVar, usesVarScript: null, isInline: false }
+      }
+      if (arg === "-W" || arg === "-X") {
+        j += 2
+        continue
+      }
+      if (arg.startsWith("-")) {
+        j++
+        continue
+      }
+      if (arg.endsWith(".py")) {
+        return { isPythonCommand: true, scriptPath: arg, assignedScript, assignedVar, usesVarScript: null, isInline: false }
+      }
+      const varMatch = arg.match(/^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/)
+      if (varMatch) {
+        return {
+          isPythonCommand: true,
+          scriptPath: null,
+          assignedScript,
+          assignedVar,
+          usesVarScript: varMatch[1],
+          isInline: false,
+        }
+      }
+      return { isPythonCommand: true, scriptPath: null, assignedScript, assignedVar, usesVarScript: null, isInline: false }
+    }
+    return { isPythonCommand: true, scriptPath: null, assignedScript, assignedVar, usesVarScript: null, isInline: false }
+  }
+
+  if (exe.endsWith(".py")) {
+    return { ...empty, scriptPath: exe, assignedScript, assignedVar }
+  }
+  return { ...empty, assignedScript, assignedVar }
+}
+
+function extractSshRemoteCommand(segment: string): { isSsh: boolean; remoteCmd: string | null } {
+  const tokens = tokenize(segment)
+  let i = skipLeadingWrappers(tokens)
   const cmd = tokens[i]
-  if (!cmd || path.posix.basename(cmd) !== "ssh") return null
+  if (!cmd || path.posix.basename(cmd) !== "ssh") return { isSsh: false, remoteCmd: null }
   i++
   while (i < tokens.length) {
     const tok = tokens[i]
@@ -227,32 +602,120 @@ function extractSshRemoteCommand(segment: string): string | null {
     break
   }
   // Skip the SSH destination host.
-  if (i >= tokens.length) return null
+  if (i >= tokens.length) return { isSsh: true, remoteCmd: null }
   i++
-  if (i >= tokens.length) return null
-  return tokens.slice(i).join(" ")
+  if (i >= tokens.length) return { isSsh: true, remoteCmd: null }
+  return { isSsh: true, remoteCmd: tokens.slice(i).join(" ") }
 }
 
-function detectRemotePython(command: string, depth = 0): boolean {
-  if (depth > 3) return true
-  const segments = HEREDOC.test(command) ? [command.split("\n", 1)[0] ?? command] : splitTopLevelSegments(command)
-  for (const segment of segments) {
-    const remoteCmd = extractSshRemoteCommand(segment)
-    if (!remoteCmd) continue
-    if (extractScriptPath(remoteCmd) !== null || isInlinePython(remoteCmd)) return true
-    if (detectRemotePython(remoteCmd, depth + 1)) return true
+function hasAnySshOrPythonInRemote(command: string, depth: number): boolean {
+  if (depth > MAX_PARSE_DEPTH) return true
+  const stripped = stripUnquotedHeredocs(command)
+  if (stripped.unterminated || stripped.hasHeredoc) return true
+  const collected = collectAllCommandSegments(stripped.text, depth)
+  if (collected.overflow) return true
+  for (const segment of collected.segments) {
+    const ssh = extractSshRemoteCommand(segment)
+    if (ssh.isSsh) {
+      if (stripped.hasHeredoc) return true
+      if (ssh.remoteCmd && hasAnySshOrPythonInRemote(ssh.remoteCmd, depth + 1)) return true
+      continue
+    }
+    const info = inspectSegmentPython(segment)
+    if (info.isPythonCommand || info.scriptPath !== null || info.assignedScript !== null || info.isInline) {
+      return true
+    }
   }
   return false
 }
 
-function extractDistinctScriptPaths(command: string): string[] {
-  if (HEREDOC.test(command)) return []
-  const seen = new Set<string>()
-  for (const segment of splitTopLevelSegments(command)) {
-    const found = extractScriptPath(segment)
-    if (found) seen.add(found)
+interface CommandAnalysis {
+  unverifiableReason: string | null
+  remotePython: boolean
+  scriptPaths: string[]
+  hasInlinePython: boolean
+  hasUnverifiableLocalPython: boolean
+}
+
+function analyzeTriageCommand(command: string): CommandAnalysis {
+  const stripped = stripUnquotedHeredocs(command)
+  if (stripped.unterminated) {
+    return {
+      unverifiableReason: "unterminated or unparseable heredoc cannot be verified",
+      remotePython: false,
+      scriptPaths: [],
+      hasInlinePython: false,
+      hasUnverifiableLocalPython: false,
+    }
   }
-  return Array.from(seen)
+
+  const collected = collectAllCommandSegments(stripped.text)
+  if (collected.overflow) {
+    return {
+      unverifiableReason: "nested or unclosed subshell syntax cannot be verified",
+      remotePython: false,
+      scriptPaths: [],
+      hasInlinePython: false,
+      hasUnverifiableLocalPython: false,
+    }
+  }
+
+  const scriptSet = new Set<string>()
+  const assignedVars = new Set<string>()
+  let hasSsh = false
+  let remotePython = false
+  let hasInline = false
+  let hasUnverifiableLocalPython = false
+  const pendingVarUses: string[] = []
+
+  for (const segment of collected.segments) {
+    const ssh = extractSshRemoteCommand(segment)
+    if (ssh.isSsh) {
+      hasSsh = true
+      if (ssh.remoteCmd && hasAnySshOrPythonInRemote(ssh.remoteCmd, 1)) {
+        remotePython = true
+      }
+      continue
+    }
+    const info = inspectSegmentPython(segment)
+    if (info.assignedScript) {
+      scriptSet.add(info.assignedScript)
+      if (info.assignedVar) assignedVars.add(info.assignedVar)
+    }
+    if (info.scriptPath) {
+      scriptSet.add(info.scriptPath)
+    } else if (info.isInline) {
+      hasInline = true
+    } else if (info.usesVarScript) {
+      pendingVarUses.push(info.usesVarScript)
+    } else if (info.isPythonCommand) {
+      hasUnverifiableLocalPython = true
+    }
+  }
+
+  if (stripped.hasHeredoc && hasSsh) {
+    return {
+      unverifiableReason: "command combining heredoc with ssh cannot be verified",
+      remotePython: true,
+      scriptPaths: Array.from(scriptSet),
+      hasInlinePython: hasInline,
+      hasUnverifiableLocalPython,
+    }
+  }
+
+  for (const varName of pendingVarUses) {
+    if (!assignedVars.has(varName)) {
+      hasUnverifiableLocalPython = true
+    }
+  }
+
+  return {
+    unverifiableReason: null,
+    remotePython,
+    scriptPaths: Array.from(scriptSet),
+    hasInlinePython: hasInline,
+    hasUnverifiableLocalPython,
+  }
 }
 
 function matchFirstRegex(command: string, patterns: RegExp[]): RegExp | null {
@@ -300,7 +763,11 @@ function resolveTargets(env: NodeJS.ProcessEnv = process.env): KiloTarget[] {
   return [{ key: "env-fallback", url: base, ready: true, error: null, authHeader: () => null }]
 }
 
-function resolveFileContentTarget(env: NodeJS.ProcessEnv): { url: string; auth: string | null } | null {
+function resolveTargetOrPrimary(
+  explicitTarget: KiloTarget | undefined,
+  env: NodeJS.ProcessEnv,
+): { url: string; auth: string | null } | null {
+  if (explicitTarget) return { url: explicitTarget.url.replace(/\/+$/, ""), auth: explicitTarget.authHeader() }
   const primary = kilo.primaryTarget()
   if (primary) return { url: primary.url.replace(/\/+$/, ""), auth: primary.authHeader() }
   const base = env.KILO_SERVER_URL?.trim().replace(/\/+$/, "")
@@ -355,9 +822,36 @@ function recordAndReturn(
 
 // ---------------------------------------------------------------- external_directory lookup
 
+async function fetchMessagesForTarget(
+  sessionID: string,
+  env: NodeJS.ProcessEnv,
+  explicitTarget?: KiloTarget,
+): Promise<unknown[] | null> {
+  if (!explicitTarget) {
+    if (!kilo.primaryTarget() && (env.KILO_SERVER_PASSWORD || env.KILO_SERVER_PASSWORD_FILE)) {
+      return null
+    }
+    return fetchSessionMessages(sessionID, env)
+  }
+  const target = resolveTargetOrPrimary(explicitTarget, env)
+  if (!target) return null
+  try {
+    const res = await fetch(`${target.url}/session/${encodeURIComponent(sessionID)}/message`, {
+      headers: target.auth ? { authorization: target.auth } : {},
+      signal: AbortSignal.timeout(enrichTimeoutMs(env)),
+    })
+    if (!res.ok) return null
+    const body: unknown = await res.json()
+    return Array.isArray(body) ? body : null
+  } catch {
+    return null
+  }
+}
+
 async function resolveExternalDirectoryTool(
   request: TriagePermissionRequest,
   env: NodeJS.ProcessEnv,
+  explicitTarget?: KiloTarget,
 ): Promise<string | null> {
   const metaTool = request.metadata?.tool
   if (typeof metaTool === "string" && metaTool.trim()) {
@@ -365,7 +859,7 @@ async function resolveExternalDirectoryTool(
   }
   const callID = request.tool?.callID
   if (typeof callID !== "string" || !callID.trim()) return null
-  const messages = await fetchSessionMessages(request.sessionID, env)
+  const messages = await fetchMessagesForTarget(request.sessionID, env, explicitTarget)
   if (!messages) return null
   for (let i = messages.length - 1; i >= 0; i--) {
     const parts = (messages[i] as { parts?: unknown } | null)?.parts
@@ -387,8 +881,9 @@ async function fetchProjectFileText(
   projectDir: string,
   relativePath: string,
   env: NodeJS.ProcessEnv,
+  explicitTarget?: KiloTarget,
 ): Promise<{ ok: true; content: string } | { ok: false; error: string }> {
-  const target = resolveFileContentTarget(env)
+  const target = resolveTargetOrPrimary(explicitTarget, env)
   if (!target) return { ok: false, error: "no kilo server target available to read script" }
   const params = new URLSearchParams({ path: relativePath, directory: projectDir })
   try {
@@ -417,6 +912,7 @@ async function evaluateLocalScript(
   redactedCommand: string,
   scriptPath: string,
   env: NodeJS.ProcessEnv,
+  explicitTarget?: KiloTarget,
 ): Promise<TriageGateDecision> {
   if (!enrichEnabled(env)) {
     return recordAndReturn(
@@ -464,7 +960,7 @@ async function evaluateLocalScript(
     )
   }
 
-  const fetched = await fetchProjectFileText(projectRoot, relativePath, env)
+  const fetched = await fetchProjectFileText(projectRoot, relativePath, env, explicitTarget)
   if (!fetched.ok) {
     return recordAndReturn(
       request,
@@ -611,6 +1107,7 @@ async function evaluateInlinePython(
 export async function evaluateTriagePermission(
   request: TriagePermissionRequest,
   env: NodeJS.ProcessEnv = process.env,
+  target?: KiloTarget,
 ): Promise<TriageGateDecision> {
   const triageRecord = getTriageSession(request.sessionID, env)
   if (!triageRecord) return { decision: null }
@@ -626,7 +1123,7 @@ export async function evaluateTriagePermission(
   }
 
   if (request.permission === "external_directory") {
-    const tool = await resolveExternalDirectoryTool(request, env)
+    const tool = await resolveExternalDirectoryTool(request, env, target)
     const command = describeNonBashCommand(request)
     if (tool && EXTERNAL_DIR_READ_TOOLS.has(tool)) {
       return recordAndReturn(request, triageRecord, { decision: "once", source: "triage-policy" }, { command }, env)
@@ -709,8 +1206,18 @@ export async function evaluateTriagePermission(
     )
   }
 
-  // Priority 4: remote ssh python cannot be verified locally -> fail closed.
-  if (detectRemotePython(redactedCommand)) {
+  // Priority 4: parse heredocs/subshells/ssh/python fail-closed.
+  const analysis = analyzeTriageCommand(redactedCommand)
+  if (analysis.unverifiableReason) {
+    return recordAndReturn(
+      request,
+      triageRecord,
+      { decision: "reject", source: "triage-policy", error: analysis.unverifiableReason },
+      { command: redactedCommand },
+      env,
+    )
+  }
+  if (analysis.remotePython) {
     return recordAndReturn(
       request,
       triageRecord,
@@ -721,8 +1228,7 @@ export async function evaluateTriagePermission(
   }
 
   // Priority 5: local Python script or inline Python -> triage gateway classifier.
-  const scriptPaths = extractDistinctScriptPaths(redactedCommand)
-  if (scriptPaths.length > 1) {
+  if (analysis.scriptPaths.length > 1) {
     return recordAndReturn(
       request,
       triageRecord,
@@ -731,10 +1237,19 @@ export async function evaluateTriagePermission(
       env,
     )
   }
-  if (scriptPaths.length === 1) {
-    return evaluateLocalScript(request, triageRecord, rawCommand, redactedCommand, scriptPaths[0], env)
+  if (analysis.hasUnverifiableLocalPython) {
+    return recordAndReturn(
+      request,
+      triageRecord,
+      { decision: "reject", source: "triage-policy", error: "unverifiable python invocation cannot be approved" },
+      { command: redactedCommand },
+      env,
+    )
   }
-  if (isInlinePython(redactedCommand)) {
+  if (analysis.scriptPaths.length === 1) {
+    return evaluateLocalScript(request, triageRecord, rawCommand, redactedCommand, analysis.scriptPaths[0], env, target)
+  }
+  if (analysis.hasInlinePython) {
     return evaluateInlinePython(request, triageRecord, redactedCommand, env)
   }
 
@@ -834,7 +1349,7 @@ async function handlePermission(target: KiloTarget, rawRequest: unknown, env: No
   if (inFlight.has(rawRequest.id)) return
   inFlight.add(rawRequest.id)
   try {
-    const result = await evaluateTriagePermission(rawRequest, env)
+    const result = await evaluateTriagePermission(rawRequest, env, target)
     if (result.decision === null) return
     await replyToPermission(target, rawRequest.id, result.decision)
   } catch (err) {
