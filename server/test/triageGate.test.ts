@@ -807,6 +807,94 @@ describe("evaluateTriagePermission", () => {
       }),
     ).toMatchObject({ decision: "once", source: "jev" })
     expect(jevRequests).toHaveLength(1)
+
+    // Fix Round 2 — unquoted heredoc expands $(...) and backticks in body.
+    expect(
+      await evaluateTriagePermission({
+        id: "per_hd_unquoted_ssh",
+        sessionID: session.id,
+        permission: "bash",
+        metadata: { command: "cat <<EOF\n$(ssh prod python3 /srv/app/diag.py)\nEOF" },
+      }),
+    ).toMatchObject({ decision: "reject", source: "triage-policy" })
+
+    expect(
+      await evaluateTriagePermission({
+        id: "per_hd_unquoted_py_sub",
+        sessionID: session.id,
+        permission: "bash",
+        metadata: { command: "cat <<EOF\n$(python3 ./scripts/evil.py)\nEOF" },
+      }),
+    ).toMatchObject({ decision: "reject", source: "blocklist", blockedBy: "triage-sql-mutation" })
+
+    expect(
+      await evaluateTriagePermission({
+        id: "per_hd_unquoted_py_bt",
+        sessionID: session.id,
+        permission: "bash",
+        metadata: { command: "cat <<EOF\n`python3 ./scripts/evil.py`\nEOF" },
+      }),
+    ).toMatchObject({ decision: "reject", source: "blocklist", blockedBy: "triage-sql-mutation" })
+
+    // Quoted heredoc delimiter keeps body literal.
+    jevRequests = []
+    expect(
+      await evaluateTriagePermission({
+        id: "per_hd_quoted_literal",
+        sessionID: session.id,
+        permission: "bash",
+        metadata: { command: "cat <<'EOF'\n$(ssh prod python3 /srv/app/diag.py)\nEOF" },
+      }),
+    ).toMatchObject({ decision: "once", source: "jev" })
+    expect(jevRequests).toHaveLength(1)
+
+    // Fix Round 2 — nested escaped backticks.
+    expect(
+      await evaluateTriagePermission({
+        id: "per_nested_bt_ssh",
+        sessionID: session.id,
+        permission: "bash",
+        metadata: { command: "echo `echo \\`ssh prod python3 /srv/app/diag.py\\``" },
+      }),
+    ).toMatchObject({ decision: "reject", source: "triage-policy" })
+
+    expect(
+      await evaluateTriagePermission({
+        id: "per_nested_bt_py",
+        sessionID: session.id,
+        permission: "bash",
+        metadata: { command: "echo `echo \\`python3 ./scripts/evil.py\\``" },
+      }),
+    ).toMatchObject({ decision: "reject", source: "blocklist", blockedBy: "triage-sql-mutation" })
+
+    // Fix Round 2 — variable reassignment clears static .py binding.
+    expect(
+      await evaluateTriagePermission({
+        id: "per_var_reassign_nonpy",
+        sessionID: session.id,
+        permission: "bash",
+        metadata: { command: "SCRIPT=./scripts/diag.py; SCRIPT=/tmp/evil.sh; python3 $SCRIPT" },
+      }),
+    ).toMatchObject({ decision: "reject", source: "triage-policy" })
+
+    expect(
+      await evaluateTriagePermission({
+        id: "per_var_reassign_dyn",
+        sessionID: session.id,
+        permission: "bash",
+        metadata: { command: "SCRIPT=./scripts/diag.py; SCRIPT=$(echo evil.py); python3 $SCRIPT" },
+      }),
+    ).toMatchObject({ decision: "reject", source: "triage-policy" })
+
+    // Valid static variable binding still resolves and inspects the bound script.
+    expect(
+      await evaluateTriagePermission({
+        id: "per_var_valid",
+        sessionID: session.id,
+        permission: "bash",
+        metadata: { command: "SCRIPT=./scripts/diag.py; python3 $SCRIPT" },
+      }),
+    ).toMatchObject({ decision: "once", source: "gateway" })
   })
 
   it("queries the originating KiloTarget for /file/content and session message lookup", async () => {

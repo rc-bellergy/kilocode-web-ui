@@ -108,9 +108,13 @@ interface HeredocStripResult {
   text: string
   hasHeredoc: boolean
   unterminated: boolean
+  expandedBodies: string[]
 }
 
-function parseHeredocDelimiter(line: string, startIndex: number): { delimiter: string; stripTabs: boolean } | null {
+function parseHeredocDelimiter(
+  line: string,
+  startIndex: number,
+): { delimiter: string; stripTabs: boolean; quoted: boolean } | null {
   let i = startIndex
   let stripTabs = false
   if (line[i] === "-") {
@@ -122,6 +126,7 @@ function parseHeredocDelimiter(line: string, startIndex: number): { delimiter: s
 
   let delimiter = ""
   let quote: string | null = null
+  let quoted = false
   let hasContent = false
   while (i < line.length) {
     const ch = line[i]
@@ -144,11 +149,13 @@ function parseHeredocDelimiter(line: string, startIndex: number): { delimiter: s
     }
     if (ch === "'" || ch === '"') {
       quote = ch
+      quoted = true
       hasContent = true
       i++
       continue
     }
     if (ch === "\\" && i + 1 < line.length) {
+      quoted = true
       delimiter += line[++i]
       hasContent = true
       i++
@@ -160,17 +167,21 @@ function parseHeredocDelimiter(line: string, startIndex: number): { delimiter: s
     i++
   }
   if (quote !== null || !hasContent || !delimiter) return null
-  return { delimiter, stripTabs }
+  return { delimiter, stripTabs, quoted }
 }
 
 /**
- * Strip unquoted heredoc bodies while preserving non-heredoc command lines.
+ * Strip heredoc bodies while preserving non-heredoc command lines.
+ * Quoted delimiters (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) are literal bodies;
+ * unquoted heredoc bodies are returned in `expandedBodies` so command
+ * substitutions (`$(...)`, backticks) inside them are still inspected.
  * Quoted `"<<"`, here-strings (`<<<`), and multiline quoted strings are ignored.
  */
 function stripUnquotedHeredocs(command: string): HeredocStripResult {
   const lines = command.split("\n")
   const out: string[] = []
-  const queue: Array<{ delimiter: string; stripTabs: boolean }> = []
+  const expandedBodies: string[] = []
+  const queue: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean }> = []
   let quote: string | null = null
   let hasHeredoc = false
   let unterminated = false
@@ -201,7 +212,7 @@ function stripUnquotedHeredocs(command: string): HeredocStripResult {
         const parsed = parseHeredocDelimiter(line, i + 2)
         if (!parsed) {
           unterminated = true
-          return { text: out.join("\n"), hasHeredoc, unterminated }
+          return { text: out.join("\n"), hasHeredoc, unterminated, expandedBodies }
         }
         queue.push(parsed)
         i++
@@ -209,6 +220,7 @@ function stripUnquotedHeredocs(command: string): HeredocStripResult {
     }
     while (quote === null && queue.length > 0) {
       const current = queue.shift()!
+      const bodyLines: string[] = []
       let closed = false
       while (idx < lines.length) {
         const bodyLine = lines[idx++]
@@ -217,15 +229,19 @@ function stripUnquotedHeredocs(command: string): HeredocStripResult {
           closed = true
           break
         }
+        if (!current.quoted) bodyLines.push(bodyLine)
       }
       if (!closed) {
         unterminated = true
-        return { text: out.join("\n"), hasHeredoc, unterminated }
+        return { text: out.join("\n"), hasHeredoc, unterminated, expandedBodies }
+      }
+      if (!current.quoted && bodyLines.length > 0) {
+        expandedBodies.push(bodyLines.join("\n"))
       }
     }
   }
 
-  return { text: out.join("\n"), hasHeredoc, unterminated }
+  return { text: out.join("\n"), hasHeredoc, unterminated, expandedBodies }
 }
 
 /** Find matching `)` index starting right after `(`, respecting quotes and nested parens. */
@@ -277,6 +293,52 @@ function findClosingBacktick(text: string, openIndex: number): number {
   return -1
 }
 
+/** Unescape POSIX backtick escapes (`\` before `` ` ``, `$`, or `\`). */
+function unescapeBacktickBody(raw: string): string {
+  let out = ""
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "\\" && i + 1 < raw.length) {
+      const next = raw[i + 1]
+      if (next === "`" || next === "$" || next === "\\") {
+        out += next
+        i++
+        continue
+      }
+    }
+    out += raw[i]
+  }
+  return out
+}
+
+/** Extract `$(...)` and backtick substitutions from an unquoted heredoc body (quotes do not suppress expansion). */
+function extractHeredocSubstitutions(body: string): { subcommands: string[]; overflow: boolean } {
+  const subcommands: string[] = []
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]
+    if (ch === "\\" && i + 1 < body.length) {
+      const next = body[i + 1]
+      if (next === "$" || next === "`" || next === "\\") {
+        i++
+        continue
+      }
+    }
+    if (ch === "$" && body[i + 1] === "(") {
+      const close = findMatchingParen(body, i + 1)
+      if (close === -1) return { subcommands, overflow: true }
+      subcommands.push(body.slice(i + 2, close))
+      i = close
+      continue
+    }
+    if (ch === "`") {
+      const close = findClosingBacktick(body, i)
+      if (close === -1) return { subcommands, overflow: true }
+      subcommands.push(unescapeBacktickBody(body.slice(i + 1, close)))
+      i = close
+    }
+  }
+  return { subcommands, overflow: false }
+}
+
 /** Extract `(...)` subshells, `$(...)` command substitutions, and backtick commands. */
 function extractEmbeddedSubcommands(text: string): { subcommands: string[]; overflow: boolean } {
   const subcommands: string[] = []
@@ -309,7 +371,7 @@ function extractEmbeddedSubcommands(text: string): { subcommands: string[]; over
     if (ch === "`") {
       const close = findClosingBacktick(text, i)
       if (close === -1) return { subcommands, overflow: true }
-      subcommands.push(text.slice(i + 1, close))
+      subcommands.push(unescapeBacktickBody(text.slice(i + 1, close)))
       i = close
       continue
     }
@@ -442,6 +504,24 @@ function tokenize(segment: string): string[] {
       cur += segment[++i]
       continue
     }
+    if (ch === "$" && segment[i + 1] === "(") {
+      const close = findMatchingParen(segment, i + 1)
+      if (close !== -1) {
+        cur += segment.slice(i, close + 1)
+        has = true
+        i = close
+        continue
+      }
+    }
+    if (ch === "`") {
+      const close = findClosingBacktick(segment, i)
+      if (close !== -1) {
+        cur += segment.slice(i, close + 1)
+        has = true
+        i = close
+        continue
+      }
+    }
     if (/\s/.test(ch)) {
       if (cur || has) {
         tokens.push(cur)
@@ -485,28 +565,27 @@ function isPythonExecutable(token: string): boolean {
 
 interface SegmentPythonInfo {
   isPythonCommand: boolean
+  hasExecutable: boolean
   scriptPath: string | null
-  assignedScript: string | null
-  assignedVar: string | null
+  assignments: Array<{ name: string; staticPyPath: string | null }>
   usesVarScript: string | null
   isInline: boolean
 }
 
 function inspectSegmentPython(segment: string): SegmentPythonInfo {
   const tokens = tokenize(segment)
+  const assignments: Array<{ name: string; staticPyPath: string | null }> = []
   const empty: SegmentPythonInfo = {
     isPythonCommand: false,
+    hasExecutable: false,
     scriptPath: null,
-    assignedScript: null,
-    assignedVar: null,
+    assignments,
     usesVarScript: null,
     isInline: false,
   }
   if (tokens.length === 0) return empty
 
   let i = 0
-  let assignedScript: string | null = null
-  let assignedVar: string | null = null
   while (i < tokens.length) {
     const tok = tokens[i]
     if (RUNNER_PREFIXES.has(tok)) {
@@ -521,10 +600,9 @@ function inspectSegmentPython(segment: string): SegmentPythonInfo {
     }
     const assignMatch = tok.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/)
     if (assignMatch) {
-      if (assignMatch[2].endsWith(".py")) {
-        assignedVar = assignMatch[1]
-        assignedScript = assignMatch[2]
-      }
+      const val = assignMatch[2]
+      const staticPyPath = val.endsWith(".py") && !/[$`]/.test(val) ? val : null
+      assignments.push({ name: assignMatch[1], staticPyPath })
       i++
       continue
     }
@@ -533,17 +611,17 @@ function inspectSegmentPython(segment: string): SegmentPythonInfo {
 
   const exe = tokens[i]
   if (!exe) {
-    return { ...empty, assignedScript, assignedVar }
+    return empty
   }
   if (isPythonExecutable(exe)) {
     let j = i + 1
     while (j < tokens.length) {
       const arg = tokens[j]
       if (arg === "-c" || arg === "-") {
-        return { isPythonCommand: true, scriptPath: null, assignedScript, assignedVar, usesVarScript: null, isInline: true }
+        return { isPythonCommand: true, hasExecutable: true, scriptPath: null, assignments, usesVarScript: null, isInline: true }
       }
       if (arg === "-m") {
-        return { isPythonCommand: true, scriptPath: null, assignedScript, assignedVar, usesVarScript: null, isInline: false }
+        return { isPythonCommand: true, hasExecutable: true, scriptPath: null, assignments, usesVarScript: null, isInline: false }
       }
       if (arg === "-W" || arg === "-X") {
         j += 2
@@ -554,28 +632,28 @@ function inspectSegmentPython(segment: string): SegmentPythonInfo {
         continue
       }
       if (arg.endsWith(".py")) {
-        return { isPythonCommand: true, scriptPath: arg, assignedScript, assignedVar, usesVarScript: null, isInline: false }
+        return { isPythonCommand: true, hasExecutable: true, scriptPath: arg, assignments, usesVarScript: null, isInline: false }
       }
       const varMatch = arg.match(/^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/)
       if (varMatch) {
         return {
           isPythonCommand: true,
+          hasExecutable: true,
           scriptPath: null,
-          assignedScript,
-          assignedVar,
+          assignments,
           usesVarScript: varMatch[1],
           isInline: false,
         }
       }
-      return { isPythonCommand: true, scriptPath: null, assignedScript, assignedVar, usesVarScript: null, isInline: false }
+      return { isPythonCommand: true, hasExecutable: true, scriptPath: null, assignments, usesVarScript: null, isInline: false }
     }
-    return { isPythonCommand: true, scriptPath: null, assignedScript, assignedVar, usesVarScript: null, isInline: false }
+    return { isPythonCommand: true, hasExecutable: true, scriptPath: null, assignments, usesVarScript: null, isInline: false }
   }
 
   if (exe.endsWith(".py")) {
-    return { ...empty, scriptPath: exe, assignedScript, assignedVar }
+    return { ...empty, hasExecutable: true, scriptPath: exe }
   }
-  return { ...empty, assignedScript, assignedVar }
+  return { ...empty, hasExecutable: true }
 }
 
 function extractSshRemoteCommand(segment: string): { isSsh: boolean; remoteCmd: string | null } {
@@ -622,7 +700,12 @@ function hasAnySshOrPythonInRemote(command: string, depth: number): boolean {
       continue
     }
     const info = inspectSegmentPython(segment)
-    if (info.isPythonCommand || info.scriptPath !== null || info.assignedScript !== null || info.isInline) {
+    if (
+      info.isPythonCommand ||
+      info.scriptPath !== null ||
+      info.assignments.some((a) => a.staticPyPath !== null) ||
+      info.isInline
+    ) {
       return true
     }
   }
@@ -660,13 +743,38 @@ function analyzeTriageCommand(command: string): CommandAnalysis {
     }
   }
 
+  for (const body of stripped.expandedBodies) {
+    const subs = extractHeredocSubstitutions(body)
+    if (subs.overflow) {
+      return {
+        unverifiableReason: "unclosed command substitution in unquoted heredoc cannot be verified",
+        remotePython: false,
+        scriptPaths: [],
+        hasInlinePython: false,
+        hasUnverifiableLocalPython: false,
+      }
+    }
+    for (const sub of subs.subcommands) {
+      const nested = collectAllCommandSegments(sub, 1)
+      if (nested.overflow) {
+        return {
+          unverifiableReason: "nested or unclosed subshell syntax in heredoc cannot be verified",
+          remotePython: false,
+          scriptPaths: [],
+          hasInlinePython: false,
+          hasUnverifiableLocalPython: false,
+        }
+      }
+      collected.segments.push(...nested.segments)
+    }
+  }
+
   const scriptSet = new Set<string>()
-  const assignedVars = new Set<string>()
+  const varBindings = new Map<string, string | null>()
   let hasSsh = false
   let remotePython = false
   let hasInline = false
   let hasUnverifiableLocalPython = false
-  const pendingVarUses: string[] = []
 
   for (const segment of collected.segments) {
     const ssh = extractSshRemoteCommand(segment)
@@ -678,16 +786,27 @@ function analyzeTriageCommand(command: string): CommandAnalysis {
       continue
     }
     const info = inspectSegmentPython(segment)
-    if (info.assignedScript) {
-      scriptSet.add(info.assignedScript)
-      if (info.assignedVar) assignedVars.add(info.assignedVar)
+    if (!info.hasExecutable) {
+      for (const assignment of info.assignments) {
+        varBindings.set(assignment.name, assignment.staticPyPath)
+      }
+      continue
+    }
+    const effectiveBindings =
+      info.assignments.length > 0 ? new Map(varBindings) : varBindings
+    if (info.assignments.length > 0) {
+      for (const assignment of info.assignments) {
+        effectiveBindings.set(assignment.name, assignment.staticPyPath)
+      }
     }
     if (info.scriptPath) {
       scriptSet.add(info.scriptPath)
     } else if (info.isInline) {
       hasInline = true
     } else if (info.usesVarScript) {
-      pendingVarUses.push(info.usesVarScript)
+      const bound = effectiveBindings.get(info.usesVarScript) ?? null
+      if (bound) scriptSet.add(bound)
+      else hasUnverifiableLocalPython = true
     } else if (info.isPythonCommand) {
       hasUnverifiableLocalPython = true
     }
@@ -700,12 +819,6 @@ function analyzeTriageCommand(command: string): CommandAnalysis {
       scriptPaths: Array.from(scriptSet),
       hasInlinePython: hasInline,
       hasUnverifiableLocalPython,
-    }
-  }
-
-  for (const varName of pendingVarUses) {
-    if (!assignedVars.has(varName)) {
-      hasUnverifiableLocalPython = true
     }
   }
 
