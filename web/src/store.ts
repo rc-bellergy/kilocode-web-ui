@@ -450,6 +450,7 @@ export const useStore = create<AppState>((set, get) => ({
     }
     try {
       const sessions = await api.get.sessions(directory)
+      if (get().directory !== directory) return
       set({ sessions: sessions.sort((a, b) => b.time.updated - a.time.updated) })
     } catch (err) {
       if (!(err instanceof ApiError && err.status === 401)) get().showToast(errText(err))
@@ -553,9 +554,13 @@ export const useStore = create<AppState>((set, get) => ({
           .sessionInfo(directory, id)
           .then((info) => {
             set((s) => {
-              if (s.sessions.some((x) => x.id === info.id)) return {}
-              return { sessions: [info, ...s.sessions].sort((a, b) => b.time.updated - a.time.updated) }
+              if (s.openSessionID !== info.id) return {}
+              const rest = s.sessions.filter((x) => x.id !== info.id)
+              return { sessions: [info, ...rest].sort((a, b) => b.time.updated - a.time.updated) }
             })
+            if (info.directory && info.directory !== get().directory && get().openSessionID === info.id) {
+              get().setDirectory(info.directory)
+            }
           })
           .catch(() => {
             /* message fetch below surfaces real errors */
