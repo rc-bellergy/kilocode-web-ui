@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test"
 import { control, killMock, startMock } from "./mock-kilo-process"
-import { createMockSession, login, resetMock } from "./helpers"
+import { createMockSession, login, openProject, resetMock } from "./helpers"
 
 test.beforeEach(async () => {
   await resetMock()
@@ -9,6 +9,7 @@ test.beforeEach(async () => {
 test.describe("E2E-9 automatic recovery (attached mode)", () => {
   test("backend re-attaches after the target kilo server restarts (P0-1)", async ({ page }) => {
     await login(page)
+    await openProject(page)
     const sessionID = await createMockSession()
     await expect(page.getByText("New session -", { exact: false })).toBeVisible({ timeout: 15_000 })
 

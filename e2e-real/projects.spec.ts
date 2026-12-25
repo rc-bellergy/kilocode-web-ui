@@ -4,6 +4,7 @@ import { loginReal, selectTestProject } from "./helpers"
 test.describe("E2E-2R multi-project switching (real projects)", () => {
   test("switching scopes the session list to each worktree", async ({ page }) => {
     await loginReal(page)
+    await page.goto("/sessions")
     const select = page.getByTitle("Active project")
     await expect(select).toBeVisible({ timeout: 30_000 })
 

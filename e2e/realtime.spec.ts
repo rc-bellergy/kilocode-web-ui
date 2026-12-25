@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test"
 import { control, killMock, startMock } from "./mock-kilo-process"
-import { createMockSession, login, openSession, resetMock, PROJECT_A } from "./helpers"
+import { createMockSession, login, openProject, openSession, resetMock, PROJECT_A } from "./helpers"
 
 test.beforeEach(async ({ page }) => {
   await resetMock()
@@ -8,8 +8,9 @@ test.beforeEach(async ({ page }) => {
 
 test.describe("E2E-7 realtime updates and reconnect gap-fill", () => {
   test("killed mock → disconnected indicator → restart → gap-fill refetches sessions/statuses AND projects/agents/providers (P0-3)", async ({ page }) => {
-    // While healthy: log in and see the project selector with both projects.
+    // While healthy: log in and open project A's sessions page with both projects available.
     await login(page)
+    await openProject(page, PROJECT_A)
     await expect(page.getByTitle("Active project")).toHaveValue("/tmp/kilo-e2e/project-a")
 
     // Kill the mock kilo: UI shows the disconnect state and a banner.
@@ -19,8 +20,8 @@ test.describe("E2E-7 realtime updates and reconnect gap-fill", () => {
       timeout: 20_000,
     })
 
-    // Reload while kilo is down: init fails to fetch projects → selector absent.
-    await page.reload()
+    // Reload /sessions while kilo is down: init fails to fetch projects → selector absent.
+    await page.goto("/sessions")
     await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible({ timeout: 20_000 })
     await expect(page.getByTitle("Active project")).toHaveCount(0)
 
@@ -42,6 +43,7 @@ test.describe("E2E-7 realtime updates and reconnect gap-fill", () => {
 
   test("external session changes appear live", async ({ page }) => {
     await login(page)
+    await openProject(page, PROJECT_A)
     await expect(page.getByText("No sessions yet")).toBeVisible()
     await control("/__control/create-session", { directory: "/tmp/kilo-e2e/project-a" })
     await expect(page.getByText("New session -", { exact: false })).toBeVisible({ timeout: 15_000 })
@@ -49,6 +51,7 @@ test.describe("E2E-7 realtime updates and reconnect gap-fill", () => {
 
   test("zombie SSE stream (no events, no error) self-heals via the staleness watchdog", async ({ page }) => {
     await login(page)
+    await openProject(page, PROJECT_A)
     // The stream must be scoped and connected before wedging it.
     await expect(page.getByTitle("Active project")).toHaveValue(PROJECT_A)
     // Shrink the watchdog threshold for the test (re-read on every tick).
@@ -75,6 +78,7 @@ test.describe("E2E-7 realtime updates and reconnect gap-fill", () => {
 
   test("busy session catches up via the message poll when events are lost but the stream heartbeats", async ({ page }) => {
     await login(page)
+    await openProject(page, PROJECT_A)
     await expect(page.getByTitle("Active project")).toHaveValue(PROJECT_A)
     const sessionID = await createMockSession()
     await openSession(page, sessionID)
@@ -97,6 +101,7 @@ test.describe("E2E-7 realtime updates and reconnect gap-fill", () => {
   test("boot while kilo is down: the late-learned directory re-points the event stream", async ({ page }) => {
     await killMock()
     await login(page)
+    await page.goto("/sessions")
     // Booted against a down kilo: banner up, no projects yet; the proxy holds
     // the event stream open WITHOUT a directory.
     await expect(page.locator("div.border-b", { hasText: /unreachable|attach|Cannot attach/i })).toBeVisible({

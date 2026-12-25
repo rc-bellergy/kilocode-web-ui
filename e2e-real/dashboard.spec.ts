@@ -8,12 +8,13 @@ test.describe("E2E-3R session dashboard (real kilo)", () => {
   })
 
   test("create via UI → auto-enter → delete → removed", async ({ page }) => {
+    const dir = await selectTestProject(page)
     const before = await page.locator("a[href^='/session/']").count()
     await page.getByRole("button", { name: "New session" }).click()
     await expect(page).toHaveURL(/\/session\/ses_/, { timeout: 30_000 })
     const sessionID = page.url().split("/").pop()!
 
-    await page.goto("/")
+    await page.goto(`/sessions?directory=${encodeURIComponent(dir)}`)
     await expect(page.locator("a[href^='/session/']")).toHaveCount(before + 1, { timeout: 30_000 })
 
     const item = page.locator("li", { hasText: "New session" }).filter({ has: page.locator(`a[href='/session/${sessionID}']`) })

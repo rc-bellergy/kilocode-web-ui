@@ -15,11 +15,11 @@ test.describe("E2E-1 password login", () => {
     await expect(page).toHaveURL(/\/login$/)
   })
 
-  test("correct password enters the dashboard", async ({ page }) => {
+  test("correct password enters the projects index", async ({ page }) => {
     await page.goto("/")
     await page.fill("#password", PASSWORD)
     await page.getByRole("button", { name: /sign in/i }).click()
-    await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
+    await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible()
     await expect(page).toHaveURL(/localhost:\d+\/$|127\.0\.0\.1:\d+\/$/)
   })
 
@@ -32,7 +32,7 @@ test.describe("E2E-1 password login", () => {
     await page.goto("/")
     await page.fill("#password", PASSWORD)
     await page.getByRole("button", { name: /sign in/i }).click()
-    await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
+    await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible()
     await openSettingsMenu(page)
     await page.getByRole("menuitem", { name: "Sign out" }).click()
     await expect(page).toHaveURL(/\/login$/)

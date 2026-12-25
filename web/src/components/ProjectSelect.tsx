@@ -1,13 +1,11 @@
+import { projectLabel } from "../lib/project"
 import { useStore } from "../store"
 
-function projectLabel(p: { name?: string; worktree: string }): string {
-  if (p.name) return p.name
-  if (p.worktree === "/") return "global"
-  const parts = p.worktree.split("/").filter(Boolean)
-  return parts[parts.length - 1] ?? p.worktree
+interface ProjectSelectProps {
+  onSelect?: (dir: string) => void
 }
 
-export default function ProjectSelect() {
+export default function ProjectSelect({ onSelect }: ProjectSelectProps) {
   const auth = useStore((s) => s.auth)
   const projects = useStore((s) => s.projects)
   const directory = useStore((s) => s.directory)
@@ -31,7 +29,11 @@ export default function ProjectSelect() {
   return (
     <select
       value={directory ?? ""}
-      onChange={(e) => setDirectory(e.target.value)}
+      onChange={(e) => {
+        const next = e.target.value
+        if (onSelect) onSelect(next)
+        else setDirectory(next)
+      }}
       title="Active project"
       className="max-w-64 truncate rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-200 outline-none focus:border-sky-500"
     >

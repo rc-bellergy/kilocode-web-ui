@@ -279,6 +279,9 @@ async function expectLoaded(page: Page, base: string) {
  * passed to the create/delete helpers.
  */
 export async function selectTestProject(page: Page): Promise<string> {
+  if (!page.url().includes("/sessions")) {
+    await page.goto("/sessions")
+  }
   const select = page.getByTitle("Active project")
   await expect(select).toBeVisible({ timeout: 30_000 })
   const has = await select.locator(`option[value="${TEST_DIRECTORY}"]`).count()

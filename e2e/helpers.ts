@@ -19,6 +19,11 @@ export async function login(page: Page): Promise<void> {
   await expect(page).toHaveURL(/\/login$/)
   await page.fill("#password", PASSWORD)
   await page.getByRole("button", { name: /sign in/i }).click()
+  await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible()
+}
+
+export async function openProject(page: Page, directory = PROJECT_A): Promise<void> {
+  await page.goto(`/sessions?directory=${encodeURIComponent(directory)}`)
   await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
 }
 
@@ -100,8 +105,11 @@ export async function resetFavourites(): Promise<void> {
 }
 
 /** Create a session through the mock and return its id. */
-export async function createMockSession(directory = PROJECT_A): Promise<string> {
-  const session = (await control("/__control/create-session", { directory })) as { id: string }
+export async function createMockSession(
+  directory = PROJECT_A,
+  opts?: { title?: string; created?: number; updated?: number },
+): Promise<string> {
+  const session = (await control("/__control/create-session", { directory, ...opts })) as { id: string }
   return session.id
 }
 

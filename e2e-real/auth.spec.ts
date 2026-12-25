@@ -9,7 +9,7 @@ test.describe("E2E-1R password login", () => {
     await expect(page.getByText("Invalid password")).toBeVisible()
     await page.fill("#password", REAL_PASSWORD)
     await page.getByRole("button", { name: /sign in/i }).click()
-    await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
+    await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible()
   })
 
   test("backend restart invalidates all sessions (per-boot HMAC key)", async ({ page }) => {

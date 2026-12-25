@@ -1,5 +1,6 @@
 import { useState } from "react"
 import { Link } from "react-router-dom"
+import { sessionsPath } from "../lib/project"
 import { useStore } from "../store"
 
 function StarButton({ starred, onClick, title }: { starred: boolean; onClick: () => void; title: string }) {
@@ -50,13 +51,13 @@ export default function Models() {
     <div className="mx-auto max-w-4xl px-4 py-8">
       <div className="mb-6">
         <Link
-          to="/"
+          to={sessionsPath(directory)}
           className="mb-2 inline-flex items-center gap-1.5 text-sm text-zinc-400 transition hover:text-zinc-100"
         >
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
             <path d="M19 12H5m7-7-7 7 7 7" />
           </svg>
-          Back to sessions
+          {directory ? "Back to sessions" : "Back to projects"}
         </Link>
         <h1 className="text-xl font-semibold">Models</h1>
         <p className="text-sm text-zinc-500">

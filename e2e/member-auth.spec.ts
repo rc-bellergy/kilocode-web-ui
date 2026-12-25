@@ -51,7 +51,7 @@ test.describe("Cloudflare Access principal state and member chrome", () => {
 
     try {
       await page.goto("/")
-      await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
+      await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible()
       await expect(page).toHaveURL(/localhost:\d+\/$|127\.0\.0\.1:\d+\/$/)
 
       await expect(page.getByTestId("member-pill")).toHaveText("cs-alice@company.com · Read-only Triage")
@@ -71,7 +71,7 @@ test.describe("Cloudflare Access principal state and member chrome", () => {
 
       await page.goto("/models")
       await expect(page).toHaveURL(/localhost:\d+\/$|127\.0\.0\.1:\d+\/$/)
-      await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
+      await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible()
       expect(adminRequests).toEqual([])
     } finally {
       await context.close()
@@ -98,7 +98,7 @@ test.describe("Cloudflare Access principal state and member chrome", () => {
 
     try {
       await page.goto("/")
-      await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
+      await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible()
       await expect(page).toHaveURL(/localhost:\d+\/$|127\.0\.0\.1:\d+\/$/)
 
       await expect(page.getByTestId("member-pill")).toHaveCount(0)
@@ -161,7 +161,7 @@ test.describe("Cloudflare Access principal state and member chrome", () => {
     await expect(page).toHaveURL(/\/login$/)
     await page.fill("#password", PASSWORD)
     await page.getByRole("button", { name: /sign in/i }).click()
-    await expect(page.getByRole("heading", { name: "Sessions" })).toBeVisible()
+    await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible()
 
     await expect(page.getByTestId("member-pill")).toHaveCount(0)
     await expect(page.getByTitle("Approvals & questions")).toBeVisible()

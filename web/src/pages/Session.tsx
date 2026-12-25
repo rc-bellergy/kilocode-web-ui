@@ -6,6 +6,7 @@ import ModeSelect from "../components/ModeSelect"
 import ModelSelect from "../components/ModelSelect"
 import PlanViewer from "../components/PlanViewer"
 import QuestionForm from "../components/QuestionForm"
+import { sessionsPath } from "../lib/project"
 import { useStore } from "../store"
 
 export default function Session() {
@@ -15,6 +16,7 @@ export default function Session() {
   const messagesLoading = useStore((s) => s.messagesLoading)
   const sessions = useStore((s) => s.sessions)
   const statuses = useStore((s) => s.statuses)
+  const directory = useStore((s) => s.directory)
   const openSession = useStore((s) => s.openSession)
   const closeSession = useStore((s) => s.closeSession)
   const sendPrompt = useStore((s) => s.sendPrompt)
@@ -41,6 +43,7 @@ export default function Session() {
   const status = sessionID ? statuses[sessionID] : undefined
   const busy = status?.type === "busy" || status?.type === "retry"
   const session = sessions.find((s) => s.id === sessionID)
+  const backTo = sessionsPath(session?.directory ?? directory)
   const isMember = auth?.role === "member"
   const isTriageSession = isMember || session?.access?.triage === true
   // Members default to view-only until session.access.canOperate === true is confirmed.
@@ -129,7 +132,7 @@ function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
   return (
     <div className="mx-auto flex h-full max-w-3xl flex-col px-4">
       <div className="flex items-center gap-3 border-b border-zinc-800/70 py-3">
-        <Link to="/" className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100" title="Back to sessions">
+        <Link to={backTo} className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100" title="Back to sessions">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
             <path d="M19 12H5m7-7-7 7 7 7" />
           </svg>
