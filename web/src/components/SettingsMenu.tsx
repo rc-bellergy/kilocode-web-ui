@@ -12,6 +12,9 @@ import { useStore } from "../store"
 import type { JevAnalysisSettingsPatch } from "../lib/types"
 
 export default function SettingsMenu() {
+  const auth = useStore((s) => s.auth)
+  const isMember = auth?.role === "member"
+  const isCfAccess = auth?.authMethod === "cf-access"
   const showToast = useStore((s) => s.showToast)
   const analysisSettings = useStore((s) => s.jevAnalysisSettings)
   const setJevAnalysisEnabled = useStore((s) => s.setJevAnalysisEnabled)
@@ -29,12 +32,12 @@ export default function SettingsMenu() {
   const settingsLoaded = analysisSettings !== null
 
   useEffect(() => {
-    if (!open || !settingsLoaded) return
+    if (!open || !settingsLoaded || isMember) return
     const s = useStore.getState().jevAnalysisSettings
     setGateway(s?.gateway ?? "")
     setModel(s?.model ?? "")
     setApiKey("")
-  }, [open, settingsLoaded])
+  }, [open, settingsLoaded, isMember])
 
   useEffect(() => {
     if (!open) return
@@ -126,14 +129,16 @@ export default function SettingsMenu() {
           aria-label="Settings"
           className="absolute right-0 top-full z-50 mt-2 w-72 rounded-xl border border-zinc-700 bg-zinc-900 p-1.5 shadow-2xl"
         >
-          <Link
-            to="/models"
-            role="menuitem"
-            onClick={() => setOpen(false)}
-            className="block rounded-lg px-3 py-2 text-sm text-zinc-300 transition hover:bg-zinc-800 hover:text-zinc-100"
-          >
-            Models
-          </Link>
+          {!isMember && (
+            <Link
+              to="/models"
+              role="menuitem"
+              onClick={() => setOpen(false)}
+              className="block rounded-lg px-3 py-2 text-sm text-zinc-300 transition hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              Models
+            </Link>
+          )}
           <button
             role="menuitem"
             aria-pressed={prefs.enabled}
@@ -161,102 +166,114 @@ export default function SettingsMenu() {
             </span>
           </button>
           <div className="my-1 border-t border-zinc-800" />
-          <div className="px-3 py-1.5">
+          {!isMember && (
+            <>
+              <div className="px-3 py-1.5">
+                <button
+                  role="menuitem"
+                  aria-pressed={analysisOn}
+                  disabled={!analysisSettings}
+                  onClick={() => void setJevAnalysisEnabled(!analysisOn)}
+                  className="flex w-full items-center justify-between gap-3 rounded-lg px-0 py-1 text-left text-sm text-zinc-300 transition hover:text-zinc-100 disabled:cursor-default"
+                >
+                  <span className="min-w-0">
+                    <span className="block">Command analysis</span>
+                    <span className="block text-xs text-zinc-500">
+                      {analysisSettings ? "Model second opinion for held commands" : "Loading…"}
+                    </span>
+                  </span>
+                  <span
+                    className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition ${
+                      analysisOn ? "bg-sky-500" : "bg-zinc-700"
+                    }`}
+                  >
+                    <span
+                      className={`size-3 rounded-full bg-zinc-100 transition ${
+                        analysisOn ? "translate-x-3.5" : "translate-x-0.5"
+                      }`}
+                    />
+                  </span>
+                </button>
+                {analysisSettings && (
+                  <div className="mt-2 space-y-2">
+                    <label className="block">
+                      <span className="mb-1 block text-xs text-zinc-400">API gateway</span>
+                      <input
+                        type="text"
+                        value={gateway}
+                        onChange={(e) => setGateway(e.target.value)}
+                        placeholder="http://host.docker.internal:11434"
+                        maxLength={500}
+                        aria-label="Analysis API gateway"
+                        className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-sky-500"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="mb-1 block text-xs text-zinc-400">Model</span>
+                      <input
+                        type="text"
+                        value={model}
+                        onChange={(e) => setModel(e.target.value)}
+                        placeholder="qwen3.8:27b-mlx"
+                        maxLength={200}
+                        aria-label="Analysis model"
+                        className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-sky-500"
+                      />
+                    </label>
+                    <div>
+                      <span className="mb-1 block text-xs text-zinc-400">API key</span>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="password"
+                          value={apiKey}
+                          onChange={(e) => setApiKey(e.target.value)}
+                          placeholder={analysisSettings.apiKeySet ? `Saved ••••${analysisSettings.apiKeyHint}` : "Optional"}
+                          maxLength={1000}
+                          aria-label="Analysis API key"
+                          autoComplete="off"
+                          className="min-w-0 flex-1 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-sky-500"
+                        />
+                        {analysisSettings.apiKeySet && (
+                          <button
+                            onClick={() => void clearAnalysisKey()}
+                            disabled={savingConfig}
+                            className="shrink-0 rounded-md border border-zinc-700 px-2 py-1 text-xs text-zinc-400 transition hover:border-zinc-500 hover:text-zinc-200 disabled:opacity-50"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        onClick={() => void saveAnalysisConfig()}
+                        disabled={savingConfig}
+                        className="rounded-md border border-sky-500/50 bg-sky-500/10 px-3 py-1 text-xs text-sky-300 transition hover:bg-sky-500/20 disabled:opacity-50"
+                      >
+                        {savingConfig ? "Saving…" : "Save"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+              <div className="my-1 border-t border-zinc-800" />
+            </>
+          )}
+          {isCfAccess ? (
+            <div className="px-3 py-2 text-xs text-zinc-400">
+              <p className="font-medium text-zinc-200">Signed in via Cloudflare Access</p>
+              <p className="mt-0.5 truncate">{auth?.email ?? "unknown"}</p>
+              <p className="mt-0.5 text-zinc-500">{isMember ? "Read-only Triage" : "Admin"}</p>
+            </div>
+          ) : (
             <button
               role="menuitem"
-              aria-pressed={analysisOn}
-              disabled={!analysisSettings}
-              onClick={() => void setJevAnalysisEnabled(!analysisOn)}
-              className="flex w-full items-center justify-between gap-3 rounded-lg px-0 py-1 text-left text-sm text-zinc-300 transition hover:text-zinc-100 disabled:cursor-default"
+              onClick={signOut}
+              className="flex w-full items-center rounded-lg px-3 py-2 text-left text-sm text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
             >
-              <span className="min-w-0">
-                <span className="block">Command analysis</span>
-                <span className="block text-xs text-zinc-500">
-                  {analysisSettings ? "Model second opinion for held commands" : "Loading…"}
-                </span>
-              </span>
-              <span
-                className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition ${
-                  analysisOn ? "bg-sky-500" : "bg-zinc-700"
-                }`}
-              >
-                <span
-                  className={`size-3 rounded-full bg-zinc-100 transition ${
-                    analysisOn ? "translate-x-3.5" : "translate-x-0.5"
-                  }`}
-                />
-              </span>
+              Sign out
             </button>
-            {analysisSettings && (
-              <div className="mt-2 space-y-2">
-                <label className="block">
-                  <span className="mb-1 block text-xs text-zinc-400">API gateway</span>
-                  <input
-                    type="text"
-                    value={gateway}
-                    onChange={(e) => setGateway(e.target.value)}
-                    placeholder="http://host.docker.internal:11434"
-                    maxLength={500}
-                    aria-label="Analysis API gateway"
-                    className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-sky-500"
-                  />
-                </label>
-                <label className="block">
-                  <span className="mb-1 block text-xs text-zinc-400">Model</span>
-                  <input
-                    type="text"
-                    value={model}
-                    onChange={(e) => setModel(e.target.value)}
-                    placeholder="qwen3.8:27b-mlx"
-                    maxLength={200}
-                    aria-label="Analysis model"
-                    className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-sky-500"
-                  />
-                </label>
-                <div>
-                  <span className="mb-1 block text-xs text-zinc-400">API key</span>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="password"
-                      value={apiKey}
-                      onChange={(e) => setApiKey(e.target.value)}
-                      placeholder={analysisSettings.apiKeySet ? `Saved ••••${analysisSettings.apiKeyHint}` : "Optional"}
-                      maxLength={1000}
-                      aria-label="Analysis API key"
-                      autoComplete="off"
-                      className="min-w-0 flex-1 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-sky-500"
-                    />
-                    {analysisSettings.apiKeySet && (
-                      <button
-                        onClick={() => void clearAnalysisKey()}
-                        disabled={savingConfig}
-                        className="shrink-0 rounded-md border border-zinc-700 px-2 py-1 text-xs text-zinc-400 transition hover:border-zinc-500 hover:text-zinc-200 disabled:opacity-50"
-                      >
-                        Clear
-                      </button>
-                    )}
-                  </div>
-                </div>
-                <div className="flex justify-end">
-                  <button
-                    onClick={() => void saveAnalysisConfig()}
-                    disabled={savingConfig}
-                    className="rounded-md border border-sky-500/50 bg-sky-500/10 px-3 py-1 text-xs text-sky-300 transition hover:bg-sky-500/20 disabled:opacity-50"
-                  >
-                    {savingConfig ? "Saving…" : "Save"}
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-          <div className="my-1 border-t border-zinc-800" />
-          <button
-            role="menuitem"
-            onClick={signOut}
-            className="flex w-full items-center rounded-lg px-3 py-2 text-left text-sm text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
-          >
-            Sign out
-          </button>
+          )}
         </div>
       )}
     </div>

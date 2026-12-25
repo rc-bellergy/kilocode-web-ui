@@ -8,12 +8,17 @@ import Login from "./pages/Login"
 import Models from "./pages/Models"
 import Session from "./pages/Session"
 import { updateTitleBadge } from "./lib/notify"
+import type { AuthSessionResponse } from "./lib/types"
 import { useStore } from "./store"
 
 export default function App() {
   const location = useLocation()
   const [authChecked, setAuthChecked] = useState(false)
   const [authenticated, setAuthenticated] = useState(false)
+  const [forbiddenEmail, setForbiddenEmail] = useState<string | null>(null)
+  const [cfAccessRequired, setCfAccessRequired] = useState(false)
+  const auth = useStore((s) => s.auth)
+  const setAuth = useStore((s) => s.setAuth)
   const toast = useStore((s) => s.toast)
   const banner = useStore((s) => s.banner)
   const health = useStore((s) => s.health)
@@ -29,14 +34,43 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       try {
-        const { authenticated } = await (await fetch("/api/auth/session")).json()
-        setAuthenticated(Boolean(authenticated))
+        const res = await fetch("/api/auth/session", { credentials: "same-origin" })
+        const body = (await res.json()) as AuthSessionResponse
+        if (body.forbiddenEmail) {
+          setAuth(null)
+          setAuthenticated(false)
+          setForbiddenEmail(body.forbiddenEmail)
+          setCfAccessRequired(false)
+        } else if (body.cfAccessRequired) {
+          setAuth(null)
+          setAuthenticated(false)
+          setForbiddenEmail(null)
+          setCfAccessRequired(true)
+        } else if (body.authenticated) {
+          setAuth({
+            authMethod: body.authMethod === "cf-access" ? "cf-access" : "password",
+            email: body.email ?? null,
+            role: body.role === "member" ? "member" : "admin",
+            agents: body.agents ?? "*",
+          })
+          setForbiddenEmail(null)
+          setCfAccessRequired(false)
+          setAuthenticated(true)
+        } else {
+          setAuth(null)
+          setAuthenticated(false)
+          setForbiddenEmail(null)
+          setCfAccessRequired(false)
+        }
       } catch {
+        setAuth(null)
         setAuthenticated(false)
+        setForbiddenEmail(null)
+        setCfAccessRequired(false)
       }
       setAuthChecked(true)
     })()
-  }, [])
+  }, [setAuth])
 
   useEffect(() => {
     if (authenticated) void init()
@@ -69,12 +103,59 @@ export default function App() {
     updateTitleBadge(permissions.length + questions.length + unreadCompleted.length)
   }, [permissions.length, questions.length, unreadCompleted.length])
 
+  if (!authChecked) return null
+  if (forbiddenEmail) {
+    return (
+      <div className="grid h-full place-items-center px-4">
+        <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-8 shadow-2xl">
+          <div className="mb-4 flex items-center gap-3">
+            <span className="grid size-10 place-items-center rounded-xl bg-gradient-to-br from-sky-400 to-indigo-500 text-lg font-bold text-zinc-950">
+              K
+            </span>
+            <div>
+              <h1 className="text-lg font-semibold">Kilo Code Web UI</h1>
+              <p className="text-sm text-amber-400">Access denied</p>
+            </div>
+          </div>
+          <p className="text-sm text-zinc-300">
+            Account {forbiddenEmail} is not authorized—ask an administrator to add your email
+          </p>
+        </div>
+      </div>
+    )
+  }
+  if (cfAccessRequired) {
+    return (
+      <div className="grid h-full place-items-center px-4">
+        <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-8 shadow-2xl">
+          <div className="mb-4 flex items-center gap-3">
+            <span className="grid size-10 place-items-center rounded-xl bg-gradient-to-br from-sky-400 to-indigo-500 text-lg font-bold text-zinc-950">
+              K
+            </span>
+            <div>
+              <h1 className="text-lg font-semibold">Kilo Code Web UI</h1>
+              <p className="text-sm text-amber-400">Authentication required</p>
+            </div>
+          </div>
+          <p className="text-sm text-zinc-300">Cloudflare Access authentication required</p>
+        </div>
+      </div>
+    )
+  }
   if (location.pathname === "/login") {
     if (authenticated) return <Navigate to="/" replace />
-    return <Login onLoggedIn={() => setAuthenticated(true)} />
+    return (
+      <Login
+        onLoggedIn={() => {
+          setAuth({ authMethod: "password", email: null, role: "admin", agents: "*" })
+          setAuthenticated(true)
+        }}
+      />
+    )
   }
-  if (!authChecked) return null
   if (!authenticated) return <Navigate to="/login" replace />
+
+  const isMember = auth?.role === "member"
 
   return (
     <div className="flex h-full flex-col">
@@ -82,13 +163,25 @@ export default function App() {
         data-sse-state={sseConnected ? "connected" : "disconnected"}
         className="flex items-center justify-end gap-2 border-b border-zinc-800 bg-zinc-900/80 px-4 py-2.5 backdrop-blur"
       >
+        {isMember && (
+          <span
+            data-testid="member-pill"
+            className="mr-auto rounded-full border border-sky-500/30 bg-sky-500/10 px-3 py-1 text-xs font-medium text-sky-300"
+          >
+            {auth.email ?? "member"} · Read-only Triage
+          </span>
+        )}
         {!sseConnected && directory !== null && (
           <span className="rounded bg-amber-500/15 px-2 py-1 text-xs text-amber-400">
             events disconnected
           </span>
         )}
-        <PermissionInbox />
-        <JevAutoApprove />
+        {!isMember && (
+          <>
+            <PermissionInbox />
+            <JevAutoApprove />
+          </>
+        )}
         <SettingsMenu />
       </header>
 
@@ -102,7 +195,7 @@ export default function App() {
         <Routes>
           <Route path="/" element={<Dashboard />} />
           <Route path="/session/:sessionID" element={<Session />} />
-          <Route path="/models" element={<Models />} />
+          <Route path="/models" element={isMember ? <Navigate to="/" replace /> : <Models />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>

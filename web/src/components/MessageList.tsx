@@ -324,6 +324,13 @@ function suggestPayload(part: Extract<Part, { type: "tool" }>): { suggest: strin
   return { suggest, actions }
 }
 
+function useCanOperate(sessionID: string): boolean {
+  const auth = useStore((s) => s.auth)
+  const session = useStore((s) => s.sessions.find((x) => x.id === sessionID))
+  const isMember = auth?.role === "member"
+  return isMember ? session?.access?.canOperate === true : session?.access?.canOperate !== false
+}
+
 /**
  * The agent's `suggest` tool call (a UI affordance, not a permission gate):
  * renders the suggestion text with one button per action. Clicking a button
@@ -334,6 +341,7 @@ function suggestPayload(part: Extract<Part, { type: "tool" }>): { suggest: strin
 function SuggestToolCard({ part }: { part: Extract<Part, { type: "tool" }> }) {
   const state: ToolState = part.state
   const status = state.status
+  const canOperate = useCanOperate(part.sessionID)
   const sendPrompt = useStore((s) => s.sendPrompt)
   const messages = useStore((s) => s.messages)
   const sessionStatus = useStore((s) => s.statuses[part.sessionID])
@@ -353,7 +361,7 @@ function SuggestToolCard({ part }: { part: Extract<Part, { type: "tool" }> }) {
   const isUsed = (a: SuggestAction) => sentLabel === a.label || sentPrompts.has(a.prompt.trim())
 
   async function run(a: SuggestAction) {
-    if (isUsed(a) || busy) return
+    if (!canOperate || isUsed(a) || busy) return
     setSentLabel(a.label)
     await sendPrompt(a.prompt, { agent: null, model: null })
   }
@@ -370,7 +378,7 @@ function SuggestToolCard({ part }: { part: Extract<Part, { type: "tool" }> }) {
               <button
                 key={a.label}
                 onClick={() => void run(a)}
-                disabled={used || busy}
+                disabled={!canOperate || used || busy}
                 className={`flex w-full items-start gap-2 rounded-lg border px-3 py-2 text-left transition ${
                   used
                     ? "border-zinc-800 bg-zinc-950/60 opacity-60"
@@ -460,6 +468,7 @@ function parseAnswers(output: string | undefined): string[][] | null {
  */
 function QuestionToolCard({ part }: { part: Extract<Part, { type: "tool" }> }) {
   const state: ToolState = part.state
+  const canOperate = useCanOperate(part.sessionID)
   const questions = useStore((s) => s.questions)
   const replyQuestion = useStore((s) => s.replyQuestion)
   const rejectQuestion = useStore((s) => s.rejectQuestion)
@@ -470,7 +479,7 @@ function QuestionToolCard({ part }: { part: Extract<Part, { type: "tool" }> }) {
   const answers = state.status === "completed" ? parseAnswers(state.output) : null
   const dismissed = state.status === "error"
 
-  if (pending && (state.status === "pending" || state.status === "running")) {
+  if (canOperate && pending && (state.status === "pending" || state.status === "running")) {
     return <QuestionForm request={pending} onSubmit={(a) => replyQuestion(pending.id, a)} onDismiss={() => rejectQuestion(pending.id)} />
   }
 

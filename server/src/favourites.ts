@@ -88,11 +88,19 @@ export function writeFavourites(favourites: Favourite[]): void {
 
 export const favouritesRouter: Router = Router()
 
-favouritesRouter.get("/", (_req, res) => {
+favouritesRouter.get("/", (req, res) => {
+  if (req.principal?.role === "member") {
+    res.json({ favourites: [] })
+    return
+  }
   res.json({ favourites: readFavourites() })
 })
 
 favouritesRouter.put("/", (req, res) => {
+  if (req.principal?.role === "member") {
+    res.status(403).json({ error: "Admin access required" })
+    return
+  }
   const parsed = parseFavourites(req.body)
   if (!parsed.ok) {
     res.status(400).json({ error: parsed.error })

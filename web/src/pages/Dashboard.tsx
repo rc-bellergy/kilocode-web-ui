@@ -35,6 +35,8 @@ function StatusChip({ status }: { status?: { type: string } }) {
 }
 
 export default function Dashboard() {
+  const auth = useStore((s) => s.auth)
+  const projects = useStore((s) => s.projects)
   const sessions = useStore((s) => s.sessions)
   const statuses = useStore((s) => s.statuses)
   const directory = useStore((s) => s.directory)
@@ -43,9 +45,11 @@ export default function Dashboard() {
   const navigate = useNavigate()
   const [busy, setBusy] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
+  const isMember = auth?.role === "member"
+  const noProjects = isMember && projects.length === 0
 
   async function newSession() {
-    if (busy) return
+    if (busy || noProjects) return
     setBusy(true)
     const id = await createSession()
     setBusy(false)
@@ -65,7 +69,7 @@ export default function Dashboard() {
         </div>
         <button
           onClick={() => void newSession()}
-          disabled={busy}
+          disabled={busy || noProjects}
           title="New session"
           aria-label="New session"
           className="rounded-lg bg-sky-500 p-2.5 text-zinc-950 transition hover:bg-sky-400 disabled:opacity-40"
@@ -76,7 +80,11 @@ export default function Dashboard() {
         </button>
       </div>
 
-      {sessions.length === 0 ? (
+      {noProjects ? (
+        <div className="rounded-xl border border-dashed border-zinc-800 p-12 text-center text-zinc-500">
+          No projects assigned to your account. Contact an administrator for access.
+        </div>
+      ) : sessions.length === 0 ? (
         <div className="rounded-xl border border-dashed border-zinc-800 p-12 text-center text-zinc-500">
           No sessions yet. Create one to start chatting with Kilo.
         </div>
@@ -84,6 +92,7 @@ export default function Dashboard() {
         <ul className="space-y-2">
           {sessions.map((s) => {
             const status = statuses[s.id]
+            const canDelete = isMember ? s.access?.canOperate === true : s.access?.canOperate !== false
             return (
               <li
                 key={s.id}
@@ -92,6 +101,16 @@ export default function Dashboard() {
                 <Link to={`/session/${s.id}`} className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <span className="truncate font-medium text-zinc-100">{s.title || "Untitled session"}</span>
+                    {s.access?.triage ? (
+                      <span className="shrink-0 rounded-full bg-sky-500/15 px-2 py-0.5 text-xs text-sky-300">
+                        {s.access.createdBy ?? "triage"}
+                        {isMember && s.access.canOperate ? " (you)" : ""}
+                      </span>
+                    ) : s.access ? (
+                      <span className="shrink-0 rounded-full bg-zinc-700/50 px-2 py-0.5 text-xs text-zinc-300">
+                        dev
+                      </span>
+                    ) : null}
                     <StatusChip status={status} />
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-500">
@@ -110,32 +129,33 @@ export default function Dashboard() {
                     <span>{timeAgo(s.time.updated)}</span>
                   </div>
                 </Link>
-                {confirmDelete === s.id ? (
-                  <div className="flex items-center gap-2 text-xs">
+                {canDelete &&
+                  (confirmDelete === s.id ? (
+                    <div className="flex items-center gap-2 text-xs">
+                      <button
+                        onClick={() => {
+                          void deleteSession(s.id)
+                          setConfirmDelete(null)
+                        }}
+                        className="rounded bg-red-500/90 px-2.5 py-1.5 font-medium text-white hover:bg-red-500"
+                      >
+                        Delete
+                      </button>
+                      <button onClick={() => setConfirmDelete(null)} className="text-zinc-400 hover:text-zinc-200">
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
                     <button
-                      onClick={() => {
-                        void deleteSession(s.id)
-                        setConfirmDelete(null)
-                      }}
-                      className="rounded bg-red-500/90 px-2.5 py-1.5 font-medium text-white hover:bg-red-500"
+                      onClick={() => setConfirmDelete(s.id)}
+                      title="Delete session"
+                      className="rounded-lg p-2 text-zinc-600 opacity-0 transition hover:bg-zinc-800 hover:text-red-400 group-hover:opacity-100"
                     >
-                      Delete
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+                      </svg>
                     </button>
-                    <button onClick={() => setConfirmDelete(null)} className="text-zinc-400 hover:text-zinc-200">
-                      Cancel
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    onClick={() => setConfirmDelete(s.id)}
-                    title="Delete session"
-                    className="rounded-lg p-2 text-zinc-600 opacity-0 transition hover:bg-zinc-800 hover:text-red-400 group-hover:opacity-100"
-                  >
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
-                    </svg>
-                  </button>
-                )}
+                  ))}
               </li>
             )
           })}

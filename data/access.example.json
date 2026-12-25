@@ -1,0 +1,23 @@
+{
+  "defaultMemberAgent": "triage",
+  "users": {
+    "dev@company.com": {
+      "role": "admin"
+    },
+    "cs-alice@company.com": {
+      "role": "member",
+      "projects": [
+        "/Users/bellergy/Documents/Projects/project-a",
+        "/Users/bellergy/Documents/Projects/pms-monitor"
+      ]
+    }
+  },
+  "projectRules": {
+    "/Users/bellergy/Documents/Projects/project-a": {
+      "allowCommands": [
+        "^\\./scripts/check-status\\.sh(\\s|$)"
+      ],
+      "denyCommands": []
+    }
+  }
+}

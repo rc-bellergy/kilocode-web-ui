@@ -10,6 +10,7 @@ import { useStore } from "../store"
 
 export default function Session() {
   const { sessionID } = useParams<{ sessionID: string }>()
+  const auth = useStore((s) => s.auth)
   const messages = useStore((s) => s.messages)
   const messagesLoading = useStore((s) => s.messagesLoading)
   const sessions = useStore((s) => s.sessions)
@@ -40,13 +41,22 @@ export default function Session() {
   const status = sessionID ? statuses[sessionID] : undefined
   const busy = status?.type === "busy" || status?.type === "retry"
   const session = sessions.find((s) => s.id === sessionID)
-  const sessionPermissions = sessionID
-    ? permissions.filter((p) => p.sessionID === sessionID && !dismissedPermissions[p.id])
-    : []
+  const isMember = auth?.role === "member"
+  const isTriageSession = isMember || session?.access?.triage === true
+  // Members default to view-only until session.access.canOperate === true is confirmed.
+  const canOperate = isMember ? session?.access?.canOperate === true : session?.access?.canOperate !== false
+  const viewOnlyLabel =
+    session?.access?.triage && session.access.createdBy
+      ? `View-only · created by ${session.access.createdBy}`
+      : "View-only · developer session"
+  const sessionPermissions =
+    !isTriageSession && sessionID
+      ? permissions.filter((p) => p.sessionID === sessionID && !dismissedPermissions[p.id])
+      : []
   // Pending questions whose tool part is not (yet) in the transcript render
   // above the composer; matched ones render inline in the message list.
   const sessionQuestions =
-    sessionID && !messagesLoading
+    canOperate && sessionID && !messagesLoading
       ? questions.filter((q) => q.sessionID === sessionID && !hasQuestionPart(messages, q))
       : []
 
@@ -111,7 +121,7 @@ function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
 
   async function submit() {
     const t = text.trim()
-    if (!t || busy || !sessionID) return
+    if (!canOperate || !t || busy || !sessionID) return
     setText("")
     await sendPrompt(t, effectiveSelection)
   }
@@ -263,46 +273,59 @@ function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
         </div>
       )}
 
-      <div className="border-t border-zinc-800/70 py-3">
-        <textarea
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={onKeyDown}
-          placeholder={
-            isTouchDevice ? "Message Kilo… (return inserts a newline; use Send)" : "Message Kilo… (Enter to send, Shift+Enter for newline)"
-          }
-          rows={3}
-          className="w-full resize-none rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-sm outline-none placeholder:text-zinc-600 focus:border-sky-500"
-        />
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          <ModeSelect
-            value={effectiveSelection.agent}
-            onChange={(agent) => setComposer({ ...composer, agent })}
+      {canOperate ? (
+        <div className="border-t border-zinc-800/70 py-3">
+          <textarea
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={onKeyDown}
+            placeholder={
+              isTouchDevice ? "Message Kilo… (return inserts a newline; use Send)" : "Message Kilo… (Enter to send, Shift+Enter for newline)"
+            }
+            rows={3}
+            className="w-full resize-none rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-sm outline-none placeholder:text-zinc-600 focus:border-sky-500"
           />
-          <ModelSelect
-            value={effectiveSelection.model}
-            onChange={(model) => setComposer({ ...composer, model })}
-          />
-          <div className="ml-auto flex items-center gap-2">
-            {busy ? (
-              <button
-                onClick={() => void abort()}
-                className="rounded-lg border border-red-500/40 px-4 py-2 text-sm font-medium text-red-300 transition hover:bg-red-500/10"
-              >
-                Abort
-              </button>
-            ) : (
-              <button
-                onClick={() => void submit()}
-                disabled={!text.trim()}
-                className="rounded-lg bg-sky-500 px-4 py-2 text-sm font-semibold text-zinc-950 transition hover:bg-sky-400 disabled:opacity-40"
-              >
-                Send
-              </button>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            {!isTriageSession && (
+              <>
+                <ModeSelect
+                  value={effectiveSelection.agent}
+                  onChange={(agent) => setComposer({ ...composer, agent })}
+                />
+                <ModelSelect
+                  value={effectiveSelection.model}
+                  onChange={(model) => setComposer({ ...composer, model })}
+                />
+              </>
             )}
+            <div className="ml-auto flex items-center gap-2">
+              {busy ? (
+                <button
+                  onClick={() => void abort()}
+                  className="rounded-lg border border-red-500/40 px-4 py-2 text-sm font-medium text-red-300 transition hover:bg-red-500/10"
+                >
+                  Abort
+                </button>
+              ) : (
+                <button
+                  onClick={() => void submit()}
+                  disabled={!text.trim()}
+                  className="rounded-lg bg-sky-500 px-4 py-2 text-sm font-semibold text-zinc-950 transition hover:bg-sky-400 disabled:opacity-40"
+                >
+                  Send
+                </button>
+              )}
+            </div>
           </div>
         </div>
-      </div>
+      ) : (
+        <div
+          data-testid="view-only-banner"
+          className="border-t border-zinc-800/70 py-3 text-center text-sm text-zinc-400"
+        >
+          {viewOnlyLabel}
+        </div>
+      )}
 
       {planViewer && <PlanViewer path={planViewer.path} onClose={closePlanViewer} />}
     </div>

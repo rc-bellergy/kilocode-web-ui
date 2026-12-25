@@ -8,9 +8,23 @@ function projectLabel(p: { name?: string; worktree: string }): string {
 }
 
 export default function ProjectSelect() {
+  const auth = useStore((s) => s.auth)
   const projects = useStore((s) => s.projects)
   const directory = useStore((s) => s.directory)
   const setDirectory = useStore((s) => s.setDirectory)
+
+  if (auth?.role === "member" && projects.length === 1) {
+    const project = projects[0]
+    return (
+      <span
+        data-testid="project-badge"
+        title={project.worktree}
+        className="inline-flex max-w-64 items-center truncate rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-200"
+      >
+        {projectLabel(project)}
+      </span>
+    )
+  }
 
   if (projects.length <= 1 && !directory) return null
 

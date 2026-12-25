@@ -1,6 +1,11 @@
-import { afterAll, beforeEach, describe, expect, it } from "vitest"
+import crypto from "node:crypto"
+import fs from "node:fs"
 import http from "node:http"
 import type { AddressInfo } from "node:net"
+import os from "node:os"
+import path from "node:path"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest"
+import { resetAccessCaches } from "../src/access.js"
 import { createApp } from "../src/app.js"
 import {
   assertAuthConfig,
@@ -11,6 +16,7 @@ import {
   revokeToken,
   verifyToken,
 } from "../src/auth.js"
+import { clearJwksCache } from "../src/cfAccess.js"
 
 const expectedPassword = process.env.KILO_WEB_PASSWORD ?? "kilo"
 
@@ -154,7 +160,14 @@ describe("session/health endpoints", () => {
     const res = await login(expectedPassword)
     const cookie = res.headers.get("set-cookie")!.split(";")[0]
     const authed = await fetch(`${base}/api/auth/session`, { headers: { cookie } })
-    expect(await authed.json()).toEqual({ authenticated: true })
+    expect(await authed.json()).toEqual({
+      authenticated: true,
+      authMethod: "password",
+      email: null,
+      role: "admin",
+      agents: "*",
+      forbiddenEmail: null,
+    })
   })
 
   it("health is anonymous-minimal: only kilo.ready (P1-2)", async () => {
@@ -189,7 +202,14 @@ describe("requireAuth", () => {
     const res = await login(expectedPassword)
     const cookie = res.headers.get("set-cookie")!.split(";")[0]
     const before = await fetch(`${base}/api/auth/session`, { headers: { cookie } })
-    expect(await before.json()).toEqual({ authenticated: true })
+    expect(await before.json()).toEqual({
+      authenticated: true,
+      authMethod: "password",
+      email: null,
+      role: "admin",
+      agents: "*",
+      forbiddenEmail: null,
+    })
 
     const out = await fetch(`${base}/api/auth/logout`, { method: "POST", headers: { cookie } })
     expect(out.status).toBe(200)
@@ -277,5 +297,262 @@ describe("requireSameOrigin (CSRF / Origin check)", () => {
       })
       expect(res.status).toBe(403)
     }
+  })
+})
+
+describe("Cloudflare Access principal & member route guards", () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 })
+  const jwk = {
+    ...(publicKey.export({ format: "jwk" }) as crypto.JsonWebKey),
+    kid: "auth-test-k1",
+    use: "sig",
+    alg: "RS256",
+  }
+
+  let jwksServer: http.Server
+  let teamDomain: string
+  let dataDir: string
+  let savedEnv: Record<string, string | undefined> = {}
+  const ENV_KEYS = ["KILO_WEB_DATA_DIR", "CF_ACCESS_TEAM_DOMAIN", "CF_ACCESS_AUD"] as const
+
+  function signCfJwt(email: string): string {
+    const now = Math.floor(Date.now() / 1000)
+    const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid: jwk.kid })).toString("base64url")
+    const payload = Buffer.from(
+      JSON.stringify({
+        iss: teamDomain,
+        aud: ["test-aud"],
+        sub: `sub-${email}`,
+        email,
+        iat: now - 10,
+        exp: now + 300,
+      }),
+    ).toString("base64url")
+    const signingInput = `${header}.${payload}`
+    const sig = crypto.sign("RSA-SHA256", Buffer.from(signingInput), privateKey).toString("base64url")
+    return `${signingInput}.${sig}`
+  }
+
+  function writeAccessConfig(config: Record<string, unknown>): void {
+    fs.writeFileSync(path.join(dataDir, "access.json"), JSON.stringify(config, null, 2))
+  }
+
+  beforeAll(async () => {
+    jwksServer = http.createServer((req, res) => {
+      if (req.url === "/cdn-cgi/access/certs") {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify({ keys: [jwk] }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => jwksServer.listen(0, "127.0.0.1", () => resolve()))
+    teamDomain = `http://127.0.0.1:${(jwksServer.address() as AddressInfo).port}`
+  })
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => jwksServer.close(() => resolve()))
+  })
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]))
+    dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "kilo-auth-cf-"))
+    process.env.KILO_WEB_DATA_DIR = dataDir
+    process.env.CF_ACCESS_TEAM_DOMAIN = teamDomain
+    process.env.CF_ACCESS_AUD = "test-aud"
+    clearJwksCache()
+    resetAccessCaches()
+    writeAccessConfig({
+      defaultMemberAgent: "triage",
+      users: {
+        "cs-alice@company.com": {
+          role: "member",
+          enabled: true,
+          projects: ["/srv/app-a"],
+          agents: ["triage"],
+        },
+        "admin@company.com": {
+          role: "admin",
+          enabled: true,
+        },
+      },
+    })
+  })
+
+  afterEach(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    clearJwksCache()
+    resetAccessCaches()
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  })
+
+  it("returns member principal metadata for a valid Cf-Access-Jwt-Assertion", async () => {
+    const res = await fetch(`${base}/api/auth/session`, {
+      headers: { "cf-access-jwt-assertion": signCfJwt("CS-Alice@Company.com") },
+    })
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({
+      authenticated: true,
+      authMethod: "cf-access",
+      email: "cs-alice@company.com",
+      role: "member",
+      agents: ["triage"],
+      forbiddenEmail: null,
+    })
+  })
+
+  it("returns 403 forbiddenEmail for an unlisted CF Access email even with a valid kw_session cookie", async () => {
+    const loginRes = await login(expectedPassword)
+    const cookie = loginRes.headers.get("set-cookie")!.split(";")[0]
+    const headers = {
+      cookie,
+      "cf-access-jwt-assertion": signCfJwt("stranger@company.com"),
+    }
+
+    const sessionRes = await fetch(`${base}/api/auth/session`, { headers })
+    expect(sessionRes.status).toBe(403)
+    expect(await sessionRes.json()).toEqual({
+      authenticated: false,
+      forbiddenEmail: "stranger@company.com",
+    })
+
+    const kiloRes = await fetch(`${base}/api/kilo/project`, { headers })
+    expect(kiloRes.status).toBe(403)
+    expect(await kiloRes.json()).toEqual({
+      authenticated: false,
+      forbiddenEmail: "stranger@company.com",
+    })
+  })
+
+  it("rejects Cloudflare tunnel requests without a JWT even with a valid kw_session cookie", async () => {
+    const loginRes = await login(expectedPassword)
+    const cookie = loginRes.headers.get("set-cookie")!.split(";")[0]
+
+    for (const tunnelHeader of [{ "cf-ray": "abc123-HKG" }, { "cf-connecting-ip": "203.0.113.10" }]) {
+      const headers = { cookie, ...tunnelHeader }
+
+      const kiloRes = await fetch(`${base}/api/kilo/project`, { headers })
+      expect(kiloRes.status).toBe(401)
+
+      const sessionRes = await fetch(`${base}/api/auth/session`, { headers })
+      expect(sessionRes.status).toBe(401)
+      expect(await sessionRes.json()).toEqual({
+        authenticated: false,
+        cfAccessRequired: true,
+      })
+
+      const loginViaTunnel = await fetch(`${base}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify({ password: expectedPassword }),
+      })
+      expect(loginViaTunnel.status).toBe(403)
+    }
+  })
+
+  it("limits GET /api/health to kilo.ready for members while returning full status for cf-access admins", async () => {
+    const memberHealth = await fetch(`${base}/api/health`, {
+      headers: { "cf-access-jwt-assertion": signCfJwt("cs-alice@company.com") },
+    })
+    expect(memberHealth.status).toBe(200)
+    const memberBody = (await memberHealth.json()) as { kilo: Record<string, unknown> }
+    expect(Object.keys(memberBody.kilo)).toEqual(["ready"])
+    expect(typeof memberBody.kilo.ready).toBe("boolean")
+
+    const adminHealth = await fetch(`${base}/api/health`, {
+      headers: { "cf-access-jwt-assertion": signCfJwt("admin@company.com") },
+    })
+    expect(adminHealth.status).toBe(200)
+    const adminBody = (await adminHealth.json()) as { kilo: Record<string, unknown> }
+    expect(Object.keys(adminBody.kilo).sort()).toEqual(["error", "mode", "ready", "url"])
+  })
+
+  it("blocks members from /api/settings, /api/jev/*, and PUT /api/favourites while returning empty GET /api/favourites", async () => {
+    const storedFavourites = {
+      favourites: [{ providerID: "p1", modelID: "m1", name: "Secret Model", addedAt: 1 }],
+    }
+    fs.writeFileSync(path.join(dataDir, "favourites.json"), JSON.stringify(storedFavourites))
+    const memberHeaders = { "cf-access-jwt-assertion": signCfJwt("cs-alice@company.com") }
+
+    expect((await fetch(`${base}/api/settings`, { headers: memberHeaders })).status).toBe(403)
+    expect(
+      (
+        await fetch(`${base}/api/settings`, {
+          method: "PUT",
+          headers: { ...memberHeaders, "content-type": "application/json" },
+          body: JSON.stringify({ jevAnalysis: { enabled: false } }),
+        })
+      ).status,
+    ).toBe(403)
+
+    expect((await fetch(`${base}/api/jev/status`, { headers: memberHeaders })).status).toBe(403)
+    expect(
+      (
+        await fetch(`${base}/api/jev/classify`, {
+          method: "POST",
+          headers: { ...memberHeaders, "content-type": "application/json" },
+          body: JSON.stringify({ requestID: "per_1", command: "ls" }),
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await fetch(`${base}/api/jev/analyze`, {
+          method: "POST",
+          headers: { ...memberHeaders, "content-type": "application/json" },
+          body: JSON.stringify({ requestID: "per_1", command: "ls" }),
+        })
+      ).status,
+    ).toBe(403)
+
+    const favPut = await fetch(`${base}/api/favourites`, {
+      method: "PUT",
+      headers: { ...memberHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ favourites: [] }),
+    })
+    expect(favPut.status).toBe(403)
+    expect(JSON.parse(fs.readFileSync(path.join(dataDir, "favourites.json"), "utf8"))).toEqual(storedFavourites)
+
+    const favGet = await fetch(`${base}/api/favourites`, { headers: memberHeaders })
+    expect(favGet.status).toBe(200)
+    expect(await favGet.json()).toEqual({ favourites: [] })
+  })
+
+  it("immediately returns 403 forbiddenEmail when a member is disabled in access.json", async () => {
+    const token = signCfJwt("cs-alice@company.com")
+    const headers = { "cf-access-jwt-assertion": token }
+
+    const before = await fetch(`${base}/api/auth/session`, { headers })
+    expect(before.status).toBe(200)
+
+    writeAccessConfig({
+      defaultMemberAgent: "triage",
+      users: {
+        "cs-alice@company.com": {
+          role: "member",
+          enabled: false,
+          projects: ["/srv/app-a"],
+          agents: ["triage"],
+        },
+      },
+    })
+
+    const afterSession = await fetch(`${base}/api/auth/session`, { headers })
+    expect(afterSession.status).toBe(403)
+    expect(await afterSession.json()).toEqual({
+      authenticated: false,
+      forbiddenEmail: "cs-alice@company.com",
+    })
+
+    const afterKilo = await fetch(`${base}/api/kilo/project`, { headers })
+    expect(afterKilo.status).toBe(403)
+    expect(await afterKilo.json()).toEqual({
+      authenticated: false,
+      forbiddenEmail: "cs-alice@company.com",
+    })
   })
 })
