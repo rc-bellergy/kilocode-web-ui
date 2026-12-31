@@ -41,4 +41,4 @@ While the tab is open, kilo-web provides:
 
 - **Notifications**: Manage browser notification preferences.
 - **Command analysis (Admin only)**: Toggle the model second opinion globally and configure the OpenAI-compatible **API gateway**, **Model**, and write-only **API key** (stored in `data/settings.json`). Only **Clear** removes a saved API key.
-- **Session / Auth status**: Shows **Sign out** for password sessions or a Cloudflare Access notice for `cf-access` sessions.
+- **Session / Auth status**: Shows the Cloudflare Access identity notice for `cf-access` sessions and **Sign out** (redirects to `/cdn-cgi/access/logout` for Cloudflare Access sessions, or `/login` for password sessions).

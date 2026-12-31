@@ -259,21 +259,23 @@ export default function SettingsMenu() {
               <div className="my-1 border-t border-zinc-800" />
             </>
           )}
-          {isCfAccess ? (
-            <div className="px-3 py-2 text-xs text-zinc-400">
-              <p className="font-medium text-zinc-200">Signed in via Cloudflare Access</p>
-              <p className="mt-0.5 truncate">{auth?.email ?? "unknown"}</p>
-              <p className="mt-0.5 text-zinc-500">{isMember ? "Read-only Triage" : "Admin"}</p>
-            </div>
-          ) : (
-            <button
-              role="menuitem"
-              onClick={signOut}
-              className="flex w-full items-center rounded-lg px-3 py-2 text-left text-sm text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
-            >
-              Sign out
-            </button>
+          {isCfAccess && (
+            <>
+              <div className="px-3 py-2 text-xs text-zinc-400">
+                <p className="font-medium text-zinc-200">Signed in via Cloudflare Access</p>
+                <p className="mt-0.5 truncate">{auth?.email ?? "unknown"}</p>
+                <p className="mt-0.5 text-zinc-500">{isMember ? "Read-only Triage" : "Admin"}</p>
+              </div>
+              <div className="my-1 border-t border-zinc-800" />
+            </>
           )}
+          <button
+            role="menuitem"
+            onClick={signOut}
+            className="flex w-full items-center rounded-lg px-3 py-2 text-left text-sm text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
+          >
+            Sign out
+          </button>
         </div>
       )}
     </div>

@@ -121,6 +121,14 @@ export default function App() {
           <p className="text-sm text-zinc-300">
             Account {forbiddenEmail} is not authorized—ask an administrator to add your email
           </p>
+          <div className="mt-6">
+            <a
+              href="/cdn-cgi/access/logout"
+              className="inline-flex items-center justify-center rounded-lg border border-zinc-700 bg-zinc-800 px-4 py-2 text-sm font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-zinc-700 hover:text-white"
+            >
+              Sign out
+            </a>
+          </div>
         </div>
       </div>
     )
@@ -139,6 +147,14 @@ export default function App() {
             </div>
           </div>
           <p className="text-sm text-zinc-300">Cloudflare Access authentication required</p>
+          <div className="mt-6">
+            <a
+              href="/cdn-cgi/access/logout"
+              className="inline-flex items-center justify-center rounded-lg border border-zinc-700 bg-zinc-800 px-4 py-2 text-sm font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-zinc-700 hover:text-white"
+            >
+              Sign out
+            </a>
+          </div>
         </div>
       </div>
     )

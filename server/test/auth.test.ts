@@ -213,6 +213,7 @@ describe("requireAuth", () => {
 
     const out = await fetch(`${base}/api/auth/logout`, { method: "POST", headers: { cookie } })
     expect(out.status).toBe(200)
+    expect(await out.json()).toEqual({ ok: true })
 
     // Replaying the captured cookie after logout must fail immediately.
     const after = await fetch(`${base}/api/auth/session`, { headers: { cookie } })
@@ -554,5 +555,21 @@ describe("Cloudflare Access principal & member route guards", () => {
       authenticated: false,
       forbiddenEmail: "cs-alice@company.com",
     })
+  })
+
+  it("returns Cloudflare Access logoutUrl from POST /api/auth/logout on CF Access and tunnel requests", async () => {
+    const cfJwtRes = await fetch(`${base}/api/auth/logout`, {
+      method: "POST",
+      headers: { "cf-access-jwt-assertion": signCfJwt("cs-alice@company.com") },
+    })
+    expect(cfJwtRes.status).toBe(200)
+    expect(await cfJwtRes.json()).toEqual({ ok: true, logoutUrl: "/cdn-cgi/access/logout" })
+
+    const tunnelOnlyRes = await fetch(`${base}/api/auth/logout`, {
+      method: "POST",
+      headers: { "cf-ray": "logout-test-HKG" },
+    })
+    expect(tunnelOnlyRes.status).toBe(200)
+    expect(await tunnelOnlyRes.json()).toEqual({ ok: true, logoutUrl: "/cdn-cgi/access/logout" })
   })
 })

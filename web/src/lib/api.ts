@@ -82,7 +82,7 @@ export const api = {
         body: JSON.stringify({ password }),
       }),
     logout: () =>
-      json<{ ok: boolean }>("/api/auth/logout", {
+      json<{ ok: boolean; logoutUrl?: string }>("/api/auth/logout", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: "{}",

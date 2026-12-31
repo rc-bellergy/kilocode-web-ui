@@ -16,6 +16,7 @@ declare global {
 }
 
 const COOKIE_NAME = "kw_session"
+const CF_ACCESS_LOGOUT_PATH = "/cdn-cgi/access/logout"
 const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
 const MAX_ACTIVE_SESSIONS = 1_000
 
@@ -301,6 +302,10 @@ export function authRoutes(app: import("express-serve-static-core").Router) {
       sameSite: "lax",
       secure: isSecureRequest(req),
     })
+    if (req.principal?.authMethod === "cf-access" || req.cfTunnelRequest) {
+      res.json({ ok: true, logoutUrl: CF_ACCESS_LOGOUT_PATH })
+      return
+    }
     res.json({ ok: true })
   })
 

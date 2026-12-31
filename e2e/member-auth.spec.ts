@@ -66,19 +66,30 @@ test.describe("Cloudflare Access principal state and member chrome", () => {
       await expect(menu.getByText("Read-only Triage")).toBeVisible()
       await expect(menu.getByRole("menuitem", { name: "Models" })).toHaveCount(0)
       await expect(menu.getByRole("menuitem", { name: /Command analysis/ })).toHaveCount(0)
-      await expect(menu.getByRole("menuitem", { name: "Sign out" })).toHaveCount(0)
+      await expect(menu.getByRole("menuitem", { name: "Sign out" })).toBeVisible()
       await page.keyboard.press("Escape")
 
       await page.goto("/models")
       await expect(page).toHaveURL(/localhost:\d+\/$|127\.0\.0\.1:\d+\/$/)
       await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible()
       expect(adminRequests).toEqual([])
+
+      let cfLogoutHit = false
+      await page.route("**/cdn-cgi/access/logout", async (route) => {
+        cfLogoutHit = true
+        await route.fulfill({ status: 200, contentType: "text/html", body: "<h1>Logged out</h1>" })
+      })
+      await openSettingsMenu(page)
+      await page.getByRole("menuitem", { name: "Sign out" }).click()
+      await expect(page).toHaveURL(/\/cdn-cgi\/access\/logout$/)
+      await expect(page.getByRole("heading", { name: "Logged out" })).toBeVisible()
+      expect(cfLogoutHit).toBe(true)
     } finally {
       await context.close()
     }
   })
 
-  test("Cloudflare Access admin sees admin controls and read-only identity notice without Sign out", async ({
+  test("Cloudflare Access admin sees admin controls, identity notice, and Sign out", async ({
     browser,
     baseURL,
   }) => {
@@ -113,13 +124,22 @@ test.describe("Cloudflare Access principal state and member chrome", () => {
       await expect(menu.getByText("admin@company.com")).toBeVisible()
       await expect(menu.getByText("Admin", { exact: true })).toBeVisible()
       await expect(menu.getByText("Read-only Triage")).toHaveCount(0)
-      await expect(menu.getByRole("menuitem", { name: "Sign out" })).toHaveCount(0)
+      await expect(menu.getByRole("menuitem", { name: "Sign out" })).toBeVisible()
+
+      await page.route("**/cdn-cgi/access/logout", async (route) => {
+        await route.fulfill({ status: 200, contentType: "text/html", body: "<h1>Logged out</h1>" })
+      })
+      await menu.getByRole("menuitem", { name: "Sign out" }).click()
+      await expect(page).toHaveURL(/\/cdn-cgi\/access\/logout$/)
     } finally {
       await context.close()
     }
   })
 
-  test("unauthorized Cloudflare Access email shows notice card without password input", async ({ browser, baseURL }) => {
+  test("unauthorized Cloudflare Access email shows notice card with Sign out and no password input", async ({
+    browser,
+    baseURL,
+  }) => {
     const token = await signCfJwt("stranger@company.com")
     const context = await browser.newContext({
       baseURL,
@@ -132,6 +152,7 @@ test.describe("Cloudflare Access principal state and member chrome", () => {
       await expect(
         page.getByText("Account stranger@company.com is not authorized—ask an administrator to add your email"),
       ).toBeVisible()
+      await expect(page.getByRole("link", { name: "Sign out" })).toHaveAttribute("href", "/cdn-cgi/access/logout")
       await expect(page.locator("#password")).toHaveCount(0)
       await expect(page).not.toHaveURL(/\/login$/)
     } finally {
@@ -139,7 +160,10 @@ test.describe("Cloudflare Access principal state and member chrome", () => {
     }
   })
 
-  test("missing Cloudflare Access JWT on tunnel request shows auth required notice", async ({ browser, baseURL }) => {
+  test("missing Cloudflare Access JWT on tunnel request shows auth required notice with Sign out", async ({
+    browser,
+    baseURL,
+  }) => {
     const context = await browser.newContext({
       baseURL,
       extraHTTPHeaders: { "cf-ray": "e2e-missing-jwt" },
@@ -149,6 +173,7 @@ test.describe("Cloudflare Access principal state and member chrome", () => {
     try {
       await page.goto("/")
       await expect(page.getByText("Cloudflare Access authentication required")).toBeVisible()
+      await expect(page.getByRole("link", { name: "Sign out" })).toHaveAttribute("href", "/cdn-cgi/access/logout")
       await expect(page.locator("#password")).toHaveCount(0)
       await expect(page).not.toHaveURL(/\/login$/)
     } finally {

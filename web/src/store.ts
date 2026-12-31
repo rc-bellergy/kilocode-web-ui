@@ -789,13 +789,16 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   async logout() {
+    const isCfAccess = get().auth?.authMethod === "cf-access"
     disconnectEvents()
+    let logoutUrl: string | undefined
     try {
-      await api.post.logout()
+      const res = await api.post.logout()
+      logoutUrl = res.logoutUrl
     } catch {
       /* ignore */
     }
-    window.location.href = "/login"
+    window.location.href = logoutUrl ?? (isCfAccess ? "/cdn-cgi/access/logout" : "/login")
   },
 
   showToast(msg) {

@@ -86,7 +86,7 @@ Member sessions never show raw shell permission prompts. Instead, `server/src/tr
 ## 4. Member UI Behaviour
 
 - Header displays a `<email> · Read-only Triage` pill and hides admin-only controls (`PermissionInbox`, `JevAutoApprove`, `/models` route, and command analysis settings in `SettingsMenu`).
-- `SettingsMenu` gates **Sign out** and the Cloudflare Access notice on `authMethod` (`password` vs `cf-access`).
+- `SettingsMenu` displays the Cloudflare Access identity notice for `cf-access` sessions and routes **Sign out** to Cloudflare Access's `/cdn-cgi/access/logout` endpoint (instead of `/login`). Unauthorized / auth-required Cloudflare Access screens also expose a **Sign out** link so users can switch accounts.
 - Requests arriving with Cloudflare Tunnel / Access headers (`cf-access-jwt-assertion`, `cf-connecting-ip`, `cf-ray`, `cf-visitor`) **never** fall back to the shared password cookie.
 - Opening `http://127.0.0.1:5050` or `http://kilocode-web.orb.local` directly (without Cloudflare headers) keeps the `KILO_WEB_PASSWORD` login screen as an emergency/developer fallback resolving to `role: "admin"`.
 
